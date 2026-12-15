@@ -38,7 +38,7 @@ let hist = store.get(K('hist'), []);        // derniers scores (0..1)
 let days = store.get(K('days'), {});        // 'AAAA-MM-JJ' -> nb d'exercices
 // Voix séparée pour chaque langue (clé wr-voice-wo / wr-voice-ff), jamais mélangée dans les réglages communs.
 const VKEY = 'voice-' + L.code;
-let voice = store.get(VKEY, null) || (L.code === 'wo' && settings.voiceWo) || (typeof CONFIG !== 'undefined' && CONFIG.voices[L.code]) || { id: DEFAULT_VOICE.id, name: DEFAULT_VOICE.name };
+let voice = (v => v && v.id !== DEFAULT_VOICE.id ? v : null)(store.get(VKEY, null)) || (L.code === 'wo' && settings.voiceWo) || (typeof CONFIG !== 'undefined' && CONFIG.voices[L.code]) || { id: DEFAULT_VOICE.id, name: DEFAULT_VOICE.name };
 delete settings.voice; delete settings.voiceName; delete settings.voiceWo;
 const save = () => { store.set('settings', settings); store.set(K('prog'), prog); store.set(K('hist'), hist); store.set(K('days'), days); };
 
@@ -97,6 +97,7 @@ function apiErr(r, body) {
   if (r.status === 403 && /accès/.test(body)) return "Code d'accès invalide : redemande le lien à la personne qui te l'a envoyé.";
   const perm = (body.match(/permission (\w+)/) || [])[1];
   if (perm) return `Ta clé ElevenLabs n'a pas l'autorisation « ${perm} ». Sur elevenlabs.io › Developers › API Keys, modifie ta clé et mets « Voices » et « User » sur « Read » (ou « Access »), puis réessaie.`;
+  if (r.status === 402) return "Cette voix vient de la bibliothèque ElevenLabs, réservée aux abonnements payants. L'appli reprend la voix par défaut.";
   if (r.status === 401) return 'Clé API refusée. Vérifie-la dans Réglages.';
   if (r.status === 429 || /quota/i.test(body)) return 'Quota gratuit ElevenLabs épuisé pour ce mois. Passe en mode « je compare moi-même ».';
   return 'Erreur ElevenLabs (' + r.status + ') : ' + body.slice(0, 160);
@@ -111,6 +112,10 @@ async function tts(text, keep = true) {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, model_id: 'eleven_v4', language_code: L.tts, voice_settings: { stability: 0.45, similarity_boost: 0.8 } })
   });
+  if (r.status === 402) {
+    const def = (typeof CONFIG !== 'undefined' && CONFIG.voices[L.code]) || DEFAULT_VOICE;
+    if (voice.id !== def.id) { toast(apiErr(r, '')); voice = { id: def.id, name: def.name }; store.set(VKEY, voice); return tts(text, keep); }
+  }
   if (!r.ok) throw new Error(apiErr(r, await r.text()));
   const blob = await r.blob();
   if (keep) await audioPut(key, blob);
