@@ -367,12 +367,30 @@ const STYLE_FF = `GUIDE DU PULAAR PARLÉ AU SÉNÉGAL (Fuuta Tooro, Djolof) à r
 - Salutations naturelles : « Asalaa maalekum », « No mbaɗ-ɗaa ? », « Jam tan », « A waali e jam ? », « A jaaraama », « Mbaa », « Eey », « Alaa ».
 - Si tu hésites, choisis la tournure la plus simple et la plus courante.`;
 const STYLE = L.code === 'ff' ? STYLE_FF : STYLE_WO;
+// Niveau de conversation (1 à 10), propre à chaque langue, mis à jour à chaque échange et à chaque bilan.
+let convo = store.get(K('convo'), null);
+if (!convo) convo = { lvl: Math.min(3, 1 + level().i), hist: [] };
+const LVL_GUIDE = {
+  1: "Débutant complet : phrases de 2 à 5 mots, uniquement salutations, oui/non, chiffres, objets du quotidien. Répète les mots importants. Pose des questions très simples, souvent fermées.",
+  2: "Débutant : phrases courtes (4 à 7 mots), une seule idée par phrase. Réutilise beaucoup ce qu'il connaît déjà. S'il bloque, reformule plus simplement.",
+  3: "Élémentaire : 1 ou 2 phrases simples au présent, vocabulaire de tous les jours (marché, transport, travail, famille). Questions ouvertes simples.",
+  4: "Élémentaire+ : 2 phrases, présent et passé simple, quelques mots nouveaux faciles à deviner par le contexte.",
+  5: "Intermédiaire : 2 ou 3 phrases, passé, futur, négation, petites anecdotes. Demande son avis.",
+  6: "Intermédiaire+ : conversation naturelle, liaisons entre les idées, expressions courantes, moins de répétitions.",
+  7: "Avancé : débit naturel, expressions idiomatiques, humour léger, sujets variés (travail, actualité locale, projets).",
+  8: "Avancé+ : comme avec un collègue natif, tournures familières, quelques proverbes simples.",
+  9: "Quasi natif : conversation spontanée sans simplification, proverbes et images.",
+  10: "Natif : parle exactement comme entre gens du pays, sans aucune adaptation."
+};
+const saveConvo = () => store.set(K('convo'), convo);
 function sysPrompt(extra) {
   const lv = level();
   const known = ALL.filter(p => (prog[p.id]?.box || 0) >= 1).map(p => p.wo).slice(-40).join(' | ');
   return `Tu es ${L.persona}, une jeune femme de ${L.place}, chaleureuse et drôle, qui parle ${L.name}. Tu discutes avec un Béninois francophone vivant et travaillant au Sénégal pour l'aider à pratiquer le ${L.name} à l'oral.
 Situation : ${SCENES[chat.scene]}
-Niveau de l'apprenant : ${level().name} (${lv.pct} % du parcours). Phrases qu'il connaît déjà : ${known || 'les salutations de base'}.
+Niveau de l'apprenant dans les leçons : ${level().name} (${lv.pct} % du parcours). Phrases qu'il connaît déjà : ${known || 'les salutations de base'}.
+NIVEAU DE CONVERSATION ACTUEL : ${Math.round(chat.lvl || convo.lvl)}/10. ${LVL_GUIDE[Math.max(1, Math.min(10, Math.round(chat.lvl || convo.lvl)))]}
+${convo.hist.length ? 'Points à retravailler, issus des conversations précédentes (fais-les pratiquer naturellement, sans le lui dire) : ' + [...new Set(convo.hist.slice(-3).flatMap(h => h.weak || []))].slice(0, 6).join(' ; ') : ''}
 ${STYLE}
 Phrases de référence validées (réutilise-les, elles sont justes) : ${ALL.map(p => p.wo).join(' | ')}
 ${fixes.length ? 'CORRECTIONS DONNÉES PAR DES LOCUTEURS NATIFS (priorité absolue, ne refais jamais ces erreurs) :\n' + fixes.map(f => `- Ne dis pas « ${f.wrong} », dis « ${f.right} »${f.note ? ' (' + f.note + ')' : ''}`).join('\n') : ''}
@@ -406,10 +424,13 @@ async function gemini(userText) {
 - C'est une vraie conversation fluide : NE CORRIGE JAMAIS l'apprenant pendant l'échange, ne fais aucune remarque sur son ${L.name}. Réagis seulement au sens, comme une amie.
 - Réponds en 1 à 3 phrases courtes, orales, adaptées à son niveau, et relance souvent avec une question.
 - Il peut mélanger français et ${L.name} : comprends-le et réponds en ${L.name}. Sa phrase vient d'une transcription automatique qui peut contenir des erreurs : devine le sens.
-- Réponds UNIQUEMENT en JSON : {"wo": "ta réponse en ${L.name}", "fr": "traduction française"}`);
+- ADAPTE-TOI EN CONTINU : à chaque réplique, juge sa dernière phrase. S'il a répondu facilement en ${L.name}, monte un peu le niveau ; s'il a répondu en français, très court, ou semble perdu, simplifie (phrases plus courtes, mots plus connus).
+- Réponds UNIQUEMENT en JSON : {"wo": "ta réponse en ${L.name}", "fr": "traduction française", "ajust": -1 si tu dois simplifier, 0 si le niveau est bon, 1 s'il est à l'aise}`);
   const contents = chat.turns.filter(t => t.bot).flatMap(t => [{ role: 'user', parts: [{ text: t.user }] }, { role: 'model', parts: [{ text: JSON.stringify(t.bot) }] }]);
   contents.push({ role: 'user', parts: [{ text: userText }] });
   const j = await gcall(sys, contents);
+  const a = Math.max(-1, Math.min(1, Number(j.ajust) || 0));
+  chat.lvl = Math.max(1, Math.min(10, (chat.lvl || convo.lvl) + a * 0.3));
   return { wo: j.wo || '', fr: j.fr || '' };
 }
 // À la fin : bilan avec seulement les corrections importantes.
@@ -418,7 +439,7 @@ async function debrief() {
   const sys = sysPrompt(`Tu fais maintenant le BILAN de la conversation, en français, en tant que professeure bienveillante.
 - Choisis seulement les 3 à 5 erreurs les PLUS IMPORTANTES de l'apprenant (celles qui gênent la compréhension ou qui reviennent souvent). Ignore les petites fautes, les accents et les erreurs probables de transcription automatique.
 - Pour chaque phrase qu'il a dite en français faute de savoir, tu peux donner la version ${L.name} (compte-la dans les 3 à 5).
-- Réponds UNIQUEMENT en JSON : {"bravo": "1 ou 2 phrases d'encouragement concrètes", "corrections": [{"dit": "ce qu'il a dit", "correct": "la bonne phrase en ${L.name}", "pourquoi": "explication courte de la construction"}], "a_retenir": "une expression utile de la conversation à retenir, en wolof, avec sa traduction"}`);
+- Réponds UNIQUEMENT en JSON : {"bravo": "1 ou 2 phrases d'encouragement concrètes", "corrections": [{"dit": "ce qu'il a dit", "correct": "la bonne phrase en ${L.name}", "pourquoi": "explication courte de la construction"}], "a_retenir": "une expression utile de la conversation à retenir, en ${L.name}, avec sa traduction", "niveau": "note de 1 à 10 de son niveau oral réel dans cette conversation (1 = quelques mots, 10 = natif)", "points_faibles": ["2 à 4 points de grammaire ou de vocabulaire à retravailler, très courts"], "points_forts": ["1 à 3 choses qu'il maîtrise"]}`);
   return gcall(sys, [{ role: 'user', parts: [{ text: 'Voici la conversation :\n' + transcript }] }], true);
 }
 
@@ -448,7 +469,7 @@ function stopAuto() { if (vad) { clearInterval(vad); vad = null; } if (rec) stop
 function viewChat() {
   const ready = settings.key && settings.gkey;
   if (chat.handsfree === undefined) chat.handsfree = true;
-  app.innerHTML = `<div class="practice"><h1>Conversation avec ${L.persona}</h1>
+  app.innerHTML = `<div class="practice"><h1>Conversation avec ${L.persona}</h1><p><span class="mode">Niveau de conversation : ${Math.round(convo.lvl)}/10 · ${convo.hist.length} conversation${convo.hist.length > 1 ? 's' : ''}</span></p>
   ${ready ? '' : `<p class="warn">Il faut ta clé ElevenLabs et ta clé Gemini gratuite dans <a href="#reglages">Réglages</a>.</p>`}
   <p class="mute">Parle librement, en ${L.name} ou en français quand tu bloques. ${L.persona} ne te corrige pas pendant la discussion : le bilan arrive à la fin.</p>
   <label for="scene">Situation</label><select id="scene">${Object.keys(SCENES).map(k => `<option value="${k}" ${k === chat.scene ? 'selected' : ''}>${{ libre: 'Discussion libre', marche: 'Au marché', taxi: 'En taxi', bureau: 'Au bureau', famille: 'Chez la voisine' }[k]}</option>`).join('')}</select>
@@ -515,7 +536,7 @@ async function turn(text) {
     t.bot = await gemini(text); drawLog();
     days[today()] = (days[today()] || 0) + 1; save();
     chat.state?.(L.persona + ' parle…');
-    t.audio = await tts(t.bot.wo, false); await playBlob(t.audio, settings.slow ? 0.85 : 1);
+    t.audio = await tts(t.bot.wo, false); await playBlob(t.audio, settings.slow || (chat.lvl || convo.lvl) < 3 ? 0.85 : 1);
     chat.state?.('');
     if (chat.handsfree) chat.listen?.();
   } catch (e) { if (!t.bot) chat.turns.pop(); drawLog(); toast(e.message); chat.state?.(''); }
@@ -525,8 +546,19 @@ async function showDebrief() {
   const box = $('#bilan'); box.innerHTML = `<div class="card" style="margin-top:14px">${L.persona} prépare ton bilan…</div>`;
   try {
     const b = await debrief();
+    const before = convo.lvl, n = Number(b.niveau);
+    if (n >= 1 && n <= 10) {
+      // Mise à jour progressive : au plus un niveau de plus ou de moins par conversation.
+      const target = 0.6 * before + 0.4 * n + (chat.lvl ? 0.3 * (chat.lvl - before) : 0);
+      convo.lvl = Math.max(1, Math.min(10, before + Math.max(-1, Math.min(1, target - before))));
+    }
+    convo.hist.push({ d: today(), lvl: convo.lvl, eval: n || null, weak: Array.isArray(b.points_faibles) ? b.points_faibles.slice(0, 4) : [], strong: Array.isArray(b.points_forts) ? b.points_forts.slice(0, 3) : [] });
+    convo.hist = convo.hist.slice(-12); saveConvo();
+    const arrow = Math.round(convo.lvl) > Math.round(before) ? ' ↑ tu montes de niveau !' : Math.round(convo.lvl) < Math.round(before) ? ' ↓ on simplifie un peu la prochaine fois' : '';
     const cs = Array.isArray(b.corrections) ? b.corrections.slice(0, 5) : [];
     box.innerHTML = `<div class="card" style="margin-top:14px"><h2 style="margin-top:0">Ton bilan</h2><p>${esc(b.bravo || '')}</p>
+      <p><b>Niveau de conversation : ${Math.round(convo.lvl)}/10</b>${arrow}</p>
+      ${convo.hist.at(-1).weak.length ? `<p class="mute">La prochaine conversation te fera travailler : ${esc(convo.hist.at(-1).weak.join(' · '))}</p>` : ''}
       ${cs.length ? '<h3>À corriger en priorité</h3>' + cs.map((c, i) => `<div class="result"><p class="mute">Tu as dit : « ${esc(c.dit || '')} »</p>
         <div class="phrase"><button aria-label="Écouter" data-say-fix="${i}">🔊</button><div class="wo">${esc(c.correct || '')}</div></div><p class="note">${esc(c.pourquoi || '')}</p></div>`).join('') : '<p>Rien d\'important à corriger, bravo !</p>'}
       ${b.a_retenir ? `<p style="margin-top:12px"><b>À retenir :</b> ${esc(b.a_retenir)}</p>` : ''}
