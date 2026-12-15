@@ -3,10 +3,16 @@
 const API = 'https://api.elevenlabs.io/v1';
 const DEFAULT_VOICE = { id: 'EXAVITQu4vr4xnSDxMaL', name: 'Sarah (voix par défaut)' };
 const INTERVALS = [0, 10 * 60e3, 864e5, 3 * 864e5, 7 * 864e5, 16 * 864e5, 35 * 864e5]; // par « boîte »
-const LEVELS = ['Débutant', 'Premiers pas', 'Élémentaire', 'Pré-intermédiaire', 'Intermédiaire', 'Avancé', 'Comme à Dakar'];
+const LANGS = {
+  wo: { code: 'wo', name: 'wolof', Name: 'Wolof', lessons: LESSONS, tts: 'wo', stt: 'wol', persona: 'Awa', place: 'Dakar', locals: 'Sénégalais', top: 'Comme à Dakar', hello: 'Na nga def ?', greet: 'Salaam aleekum', pfx: '' },
+  ff: { code: 'ff', name: 'pulaar', Name: 'Pulaar', lessons: typeof LESSONS_FF !== 'undefined' ? LESSONS_FF : [], tts: 'ff', stt: 'ful', persona: 'Kumba', place: 'Dahra Djolof', locals: 'Haalpulaar', top: 'Comme au Djolof', hello: 'No mbaɗ-ɗaa ?', greet: 'Asalaa maalekum', pfx: 'ff-', beta: true }
+};
+const L = LANGS[(() => { try { return JSON.parse(localStorage.getItem('wr-settings') || '{}').lang; } catch { return null; } })()] || LANGS.wo;
+const LESSONS_L = L.lessons;
+const LEVELS = ['Débutant', 'Premiers pas', 'Élémentaire', 'Pré-intermédiaire', 'Intermédiaire', 'Avancé', L.top];
 
 const ALL = [];
-LESSONS.forEach(l => l.phrases.forEach((p, i) => { p.id = l.id + '-' + i; p.lesson = l; ALL.push(p); }));
+LESSONS_L.forEach(l => l.phrases.forEach((p, i) => { p.id = l.id + '-' + i; p.lesson = l; ALL.push(p); }));
 const byId = Object.fromEntries(ALL.map(p => [p.id, p]));
 
 const store = {
@@ -14,10 +20,13 @@ const store = {
   set(k, v) { try { localStorage.setItem('wr-' + k, JSON.stringify(v)); } catch {} }
 };
 let settings = store.get('settings', { key: '', voice: DEFAULT_VOICE.id, voiceName: DEFAULT_VOICE.name, slow: false });
-let prog = store.get('prog', {});        // id -> {box, due, n, last}
-let hist = store.get('hist', []);        // derniers scores (0..1)
-let days = store.get('days', {});        // 'AAAA-MM-JJ' -> nb d'exercices
-const save = () => { store.set('settings', settings); store.set('prog', prog); store.set('hist', hist); store.set('days', days); };
+const K = k => L.pfx + k; // chaque langue garde sa propre progression
+let prog = store.get(K('prog'), {});        // id -> {box, due, n, last}
+let hist = store.get(K('hist'), []);        // derniers scores (0..1)
+let days = store.get(K('days'), {});        // 'AAAA-MM-JJ' -> nb d'exercices
+if (L.code !== 'wo') { const v = store.get(K('voice'), null); settings.voice = v?.id || DEFAULT_VOICE.id; settings.voiceName = v?.name || DEFAULT_VOICE.name; }
+else if (settings.voiceWo) { settings.voice = settings.voiceWo.id; settings.voiceName = settings.voiceWo.name; }
+const save = () => { store.set('settings', settings); store.set(K('prog'), prog); store.set(K('hist'), hist); store.set(K('days'), days); };
 
 const $ = s => document.querySelector(s);
 const app = $('#app');
@@ -79,11 +88,11 @@ async function tts(text, keep = true) {
   const key = settings.voice + '|' + text;
   const cached = keep ? await audioGet(key) : null;
   if (cached) return cached;
-  if (!settings.key) throw new Error('Ajoute ta clé ElevenLabs dans Réglages pour entendre la voix wolof.');
+  if (!settings.key) throw new Error('Ajoute ta clé ElevenLabs dans Réglages pour entendre la voix ' + L.name + '.');
   if (!navigator.onLine) throw new Error('Pas de connexion : ce son n\'a pas encore été téléchargé.');
   const r = await fetch(`${API}/text-to-speech/${settings.voice}?output_format=mp3_44100_128`, {
     method: 'POST', headers: { 'xi-api-key': settings.key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, model_id: 'eleven_v4', language_code: 'wo', voice_settings: { stability: 0.45, similarity_boost: 0.8 } })
+    body: JSON.stringify({ text, model_id: 'eleven_v4', language_code: L.tts, voice_settings: { stability: 0.45, similarity_boost: 0.8 } })
   });
   if (!r.ok) throw new Error(apiErr(r, await r.text()));
   const blob = await r.blob();
@@ -119,7 +128,7 @@ const wordsOf = p => p.mots.map(([w]) => w.replace(/\(.*?\)/g, '').trim()).filte
 async function stt(blob) {
   const f = new FormData();
   f.append('model_id', 'scribe_v2');
-  f.append('language_code', 'wol');
+  f.append('language_code', L.stt);
   f.append('tag_audio_events', 'false');
   f.append('file', blob, 'voix.' + (blob.type.includes('mp4') ? 'mp4' : 'webm'));
   const r = await fetch(`${API}/speech-to-text`, { method: 'POST', headers: { 'xi-api-key': settings.key }, body: f });
@@ -169,13 +178,13 @@ function phraseBlock(p, open) {
 }
 function viewHome() {
   const lv = level(), s = streak(), dueN = ALL.filter(p => prog[p.id] && prog[p.id].due <= Date.now()).length, seen = Object.keys(prog).length;
-  const next = LESSONS.find(l => l.phrases.some(p => !prog[p.id])) || LESSONS[0];
+  const next = LESSONS_L.find(l => l.phrases.some(p => !prog[p.id])) || LESSONS_L[0];
   app.innerHTML = `
   <section class="hero">
     <div>
-      <h1>Na nga def ? Prêt pour ta séance de wolof ?</h1>
+      <h1>${esc(L.hello)} Prêt pour ta séance de ${L.name} ?</h1>${L.beta ? '<p class="mute">Version bêta : fais valider les phrases par des locuteurs et corrige-les avec le bouton « Corriger ».</p>' : ''}
       <p class="mute">Écoute, répète à voix haute, l'appli te corrige et adapte la suite à ton niveau.</p>
-      <div class="row"><a class="btn primary" href="#seance">▶ Commencer la séance</a><a class="btn" style="background:transparent;color:#fff;border-color:#fff" href="#conversation">💬 Parler avec Awa</a><a class="btn" style="background:transparent;color:#fff;border-color:#fff" href="#lecon-${next.id}">Voir la leçon « ${esc(next.titre)} »</a></div>
+      <div class="row"><a class="btn primary" href="#seance">▶ Commencer la séance</a><a class="btn" style="background:transparent;color:#fff;border-color:#fff" href="#conversation">💬 Parler avec ${L.persona}</a><a class="btn" style="background:transparent;color:#fff;border-color:#fff" href="#lecon-${next.id}">Voir la leçon « ${esc(next.titre)} »</a></div>
     </div>
     <div class="lvl">
       <span class="mute">Ton niveau</span><b>${esc(lv.name)}</b>
@@ -183,17 +192,17 @@ function viewHome() {
       <div class="stats"><span>${seen} / ${ALL.length} phrases vues</span><span>${dueN} à réviser</span><span>${s} jour${s > 1 ? 's' : ''} d'affilée</span><span>Réussite récente ${Math.round(recentAcc() * 100)} %</span></div>
     </div>
   </section>
-  ${settings.key ? '' : `<p class="warn">Pour entendre la voix wolof et être corrigé automatiquement, ajoute ta clé gratuite ElevenLabs dans <a href="#reglages">Réglages</a>. Sans clé, tu peux déjà lire les leçons et t'enregistrer.</p>`}
+  ${settings.key ? '' : `<p class="warn">Pour entendre la voix ${L.name} et être corrigé automatiquement, ajoute ta clé gratuite ElevenLabs dans <a href="#reglages">Réglages</a>. Sans clé, tu peux déjà lire les leçons et t'enregistrer.</p>`}
   <h2>Les leçons</h2>
-  <div class="grid">${LESSONS.map(lessonCard).join('')}</div>`;
+  <div class="grid">${LESSONS_L.map(lessonCard).join('')}</div>`;
 }
 function lessonCard(l) {
   const pct = lessonPct(l);
   return `<a class="card lesson" href="#lecon-${l.id}"><small>${esc(l.theme)} · ${l.phrases.length} phrases</small><h3>${esc(l.titre)}</h3><div class="bar"><i style="width:${Math.max(2, pct)}%"></i></div><small>${pct} % maîtrisé</small></a>`;
 }
-function viewLessons() { app.innerHTML = `<h1>Toutes les leçons</h1><p class="mute">Les séances suivent cet ordre, mais tu peux ouvrir n'importe quelle leçon pour écouter et lire les explications.</p><div class="grid">${LESSONS.map(lessonCard).join('')}</div>`; }
+function viewLessons() { app.innerHTML = `<h1>Toutes les leçons</h1><p class="mute">Les séances suivent cet ordre, mais tu peux ouvrir n'importe quelle leçon pour écouter et lire les explications.</p><div class="grid">${LESSONS_L.map(lessonCard).join('')}</div>`; }
 function viewLesson(id) {
-  const l = LESSONS.find(x => x.id === id); if (!l) return viewHome();
+  const l = LESSONS_L.find(x => x.id === id); if (!l) return viewHome();
   app.innerHTML = `<p><a href="#lecons">← Leçons</a></p><h1>${esc(l.titre)}</h1><p>${esc(l.intro)}</p>
   <div class="row"><button class="primary" id="guide">⏸ Pause</button><button id="drill">🎙 Passer à la pratique orale</button></div>
   <div style="display:grid;gap:12px">${l.phrases.map((p, i) => `
@@ -239,7 +248,7 @@ function renderCard() {
   const p = list[i], m = modeFor(p);
   const shown = m.k === 'repeat' ? `<div class="big">${esc(p.wo)}</div><p class="fr">${esc(p.fr)}</p>`
     : m.k === 'memory' ? `<div class="big hidden-wo">• • •</div><p class="fr">${esc(p.fr)}</p><p class="mute">Écoute, puis répète sans lire.</p>`
-    : `<p class="mute">Comment dit-on en wolof :</p><div class="big">${esc(p.fr)}</div>`;
+    : `<p class="mute">Comment dit-on en ${L.name} :</p><div class="big">${esc(p.fr)}</div>`;
   app.innerHTML = `<div class="practice">
     <div class="progress"><i style="width:${i / list.length * 100}%"></i></div>
     <span class="mode">${m.label} · ${esc(p.lesson.titre)}</span>
@@ -334,14 +343,14 @@ function renderEnd() {
 // ---------- Conversation libre (Gemini écrit, ElevenLabs écoute et parle) ----------
 const SCENES = {
   libre: 'Conversation libre et amicale entre collègues ou voisins.',
-  marche: "Tu es une vendeuse au marché Sandaga à Dakar. L'apprenant veut acheter et marchander.",
-  taxi: "Tu es une chauffeuse de taxi à Dakar. L'apprenant négocie le prix et donne la direction.",
+  marche: `Tu es une vendeuse au marché de ${L.place}. L'apprenant veut acheter et marchander.`,
+  taxi: `Tu es une chauffeuse de taxi à ${L.place}. L'apprenant négocie le prix et donne la direction.`,
   bureau: "Tu es une collègue de bureau sénégalaise. Vous parlez du travail, des réunions, de la journée.",
   famille: "Tu es une voisine sénégalaise accueillante qui prend des nouvelles de l'apprenant et de sa famille."
 };
 let chat = { scene: 'libre', turns: [] };
-let fixes = store.get('fixes', []); // corrections de l'utilisateur : {wrong, right}
-const STYLE = `GUIDE DU WOLOF PARLÉ À DAKAR (à respecter) :
+let fixes = store.get(K('fixes'), []); // corrections de l'utilisateur : {wrong, right}
+const STYLE_WO = `GUIDE DU WOLOF PARLÉ À DAKAR (à respecter) :
 - Parle comme une jeune Dakaroise : wolof urbain naturel, qui emprunte librement des mots français courants (réunion, bureau, taxi, téléphone, problème, normal, déjà) intégrés à la grammaire wolof : « Dama am réunion », « Taksi bi dafa seer ».
 - Phrases courtes et orales, pas de wolof littéraire ni de traduction mot à mot du français.
 - Utilise les tournures vivantes : « Waaw kay », « Déedéet », « Ndax… ? », « nag », « rekk », « kay », « dé », « Yaa ngi ci jamm ? », « Lu bees ? », « Dafa neex », « Amul solo », « Ba beneen yoon », « Inchallah ».
@@ -350,15 +359,23 @@ const STYLE = `GUIDE DU WOLOF PARLÉ À DAKAR (à respecter) :
 - Si tu hésites sur une expression, choisis la plus simple et la plus courante plutôt qu'une tournure rare.
 EXEMPLE DE DIALOGUE NATUREL :
 A: Salaam aleekum ! — B: Maalekum salaam ! Na nga def ? — A: Maa ngi fi rekk. Yaw nag ? — B: Jàmm rekk, alxamdulilaay. Naka liggéey bi ? — A: Dafa metti tuuti, dama am réunion ci ngoon si.`;
+const STYLE_FF = `GUIDE DU PULAAR PARLÉ AU SÉNÉGAL (Fuuta Tooro, Djolof) à respecter :
+- Parle comme une jeune Haalpulaar de Dahra Djolof : pulaar courant du Sénégal, naturel et oral, avec les emprunts habituels au wolof et au français (garaas, biro, telefon, problème).
+- Phrases courtes. Pas de fulfulde du Mali, de Guinée (pular) ou du Nigeria : uniquement le pulaar du Sénégal.
+- Grammaire : pronom avant le verbe (mi yahii, a yahay), accompli -ii / -aama / -ake, inaccompli -ay / -oto, négation -aani / -ataa, progressif miɗo + infinitif, mise en relief avec « ko » et mutation de la consonne initiale du verbe avec pronom suffixé (Ko Dakaar njahi-mi, No mbaɗ-ɗaa ?). Article après le nom selon la classe (galle oo, ndiyam ɗam, gorko oo).
+- Orthographe officielle sénégalaise : ɓ, ɗ, ŋ, ƴ, ñ, voyelles longues doublées (jooni, haalde), consonnes doubles (ɓiɓɓe).
+- Salutations naturelles : « Asalaa maalekum », « No mbaɗ-ɗaa ? », « Jam tan », « A waali e jam ? », « A jaaraama », « Mbaa », « Eey », « Alaa ».
+- Si tu hésites, choisis la tournure la plus simple et la plus courante.`;
+const STYLE = L.code === 'ff' ? STYLE_FF : STYLE_WO;
 function sysPrompt(extra) {
   const lv = level();
   const known = ALL.filter(p => (prog[p.id]?.box || 0) >= 1).map(p => p.wo).slice(-40).join(' | ');
-  return `Tu es Awa, une jeune Sénégalaise de Dakar, chaleureuse et drôle, qui discute avec un Béninois francophone vivant et travaillant au Sénégal pour l'aider à pratiquer le wolof à l'oral.
+  return `Tu es ${L.persona}, une jeune femme de ${L.place}, chaleureuse et drôle, qui parle ${L.name}. Tu discutes avec un Béninois francophone vivant et travaillant au Sénégal pour l'aider à pratiquer le ${L.name} à l'oral.
 Situation : ${SCENES[chat.scene]}
 Niveau de l'apprenant : ${level().name} (${lv.pct} % du parcours). Phrases qu'il connaît déjà : ${known || 'les salutations de base'}.
 ${STYLE}
 Phrases de référence validées (réutilise-les, elles sont justes) : ${ALL.map(p => p.wo).join(' | ')}
-${fixes.length ? 'CORRECTIONS DONNÉES PAR DES SÉNÉGALAIS (priorité absolue, ne refais jamais ces erreurs) :\n' + fixes.map(f => `- Ne dis pas « ${f.wrong} », dis « ${f.right} »${f.note ? ' (' + f.note + ')' : ''}`).join('\n') : ''}
+${fixes.length ? 'CORRECTIONS DONNÉES PAR DES LOCUTEURS NATIFS (priorité absolue, ne refais jamais ces erreurs) :\n' + fixes.map(f => `- Ne dis pas « ${f.wrong} », dis « ${f.right} »${f.note ? ' (' + f.note + ')' : ''}`).join('\n') : ''}
 ${extra}`;
 }
 async function gcall(sys, contents) {
@@ -374,10 +391,10 @@ async function gcall(sys, contents) {
 // Pendant la conversation : réponse naturelle uniquement, aucune correction.
 async function gemini(userText) {
   const sys = sysPrompt(`Règles pendant la conversation :
-- C'est une vraie conversation fluide : NE CORRIGE JAMAIS l'apprenant pendant l'échange, ne fais aucune remarque sur son wolof. Réagis seulement au sens, comme une amie.
+- C'est une vraie conversation fluide : NE CORRIGE JAMAIS l'apprenant pendant l'échange, ne fais aucune remarque sur son ${L.name}. Réagis seulement au sens, comme une amie.
 - Réponds en 1 à 3 phrases courtes, orales, adaptées à son niveau, et relance souvent avec une question.
-- Il peut mélanger français et wolof : comprends-le et réponds en wolof. Sa phrase vient d'une transcription automatique qui peut contenir des erreurs : devine le sens.
-- Réponds UNIQUEMENT en JSON : {"wo": "ta réponse en wolof", "fr": "traduction française"}`);
+- Il peut mélanger français et ${L.name} : comprends-le et réponds en ${L.name}. Sa phrase vient d'une transcription automatique qui peut contenir des erreurs : devine le sens.
+- Réponds UNIQUEMENT en JSON : {"wo": "ta réponse en ${L.name}", "fr": "traduction française"}`);
   const contents = chat.turns.filter(t => t.bot).flatMap(t => [{ role: 'user', parts: [{ text: t.user }] }, { role: 'model', parts: [{ text: JSON.stringify(t.bot) }] }]);
   contents.push({ role: 'user', parts: [{ text: userText }] });
   const j = await gcall(sys, contents);
@@ -385,11 +402,11 @@ async function gemini(userText) {
 }
 // À la fin : bilan avec seulement les corrections importantes.
 async function debrief() {
-  const transcript = chat.turns.filter(t => t.bot).map(t => `Apprenant : ${t.user}\nAwa : ${t.bot.wo}`).join('\n');
+  const transcript = chat.turns.filter(t => t.bot).map(t => `Apprenant : ${t.user}\n${L.persona} : ${t.bot.wo}`).join('\n');
   const sys = sysPrompt(`Tu fais maintenant le BILAN de la conversation, en français, en tant que professeure bienveillante.
 - Choisis seulement les 3 à 5 erreurs les PLUS IMPORTANTES de l'apprenant (celles qui gênent la compréhension ou qui reviennent souvent). Ignore les petites fautes, les accents et les erreurs probables de transcription automatique.
-- Pour chaque phrase qu'il a dite en français faute de savoir, tu peux donner la version wolof (compte-la dans les 3 à 5).
-- Réponds UNIQUEMENT en JSON : {"bravo": "1 ou 2 phrases d'encouragement concrètes", "corrections": [{"dit": "ce qu'il a dit", "correct": "la bonne phrase en wolof", "pourquoi": "explication courte de la construction"}], "a_retenir": "une expression utile de la conversation à retenir, en wolof, avec sa traduction"}`);
+- Pour chaque phrase qu'il a dite en français faute de savoir, tu peux donner la version ${L.name} (compte-la dans les 3 à 5).
+- Réponds UNIQUEMENT en JSON : {"bravo": "1 ou 2 phrases d'encouragement concrètes", "corrections": [{"dit": "ce qu'il a dit", "correct": "la bonne phrase en ${L.name}", "pourquoi": "explication courte de la construction"}], "a_retenir": "une expression utile de la conversation à retenir, en wolof, avec sa traduction"}`);
   return gcall(sys, [{ role: 'user', parts: [{ text: 'Voici la conversation :\n' + transcript }] }]);
 }
 
@@ -419,11 +436,11 @@ function stopAuto() { if (vad) { clearInterval(vad); vad = null; } if (rec) stop
 function viewChat() {
   const ready = settings.key && settings.gkey;
   if (chat.handsfree === undefined) chat.handsfree = true;
-  app.innerHTML = `<div class="practice"><h1>Conversation avec Awa</h1>
+  app.innerHTML = `<div class="practice"><h1>Conversation avec ${L.persona}</h1>
   ${ready ? '' : `<p class="warn">Il faut ta clé ElevenLabs et ta clé Gemini gratuite dans <a href="#reglages">Réglages</a>.</p>`}
-  <p class="mute">Parle librement, en wolof ou en français quand tu bloques. Awa ne te corrige pas pendant la discussion : le bilan arrive à la fin.</p>
+  <p class="mute">Parle librement, en ${L.name} ou en français quand tu bloques. ${L.persona} ne te corrige pas pendant la discussion : le bilan arrive à la fin.</p>
   <label for="scene">Situation</label><select id="scene">${Object.keys(SCENES).map(k => `<option value="${k}" ${k === chat.scene ? 'selected' : ''}>${{ libre: 'Discussion libre', marche: 'Au marché', taxi: 'En taxi', bureau: 'Au bureau', famille: 'Chez la voisine' }[k]}</option>`).join('')}</select>
-  <label><input type="checkbox" id="hf" style="width:auto;min-height:0" ${chat.handsfree ? 'checked' : ''}> Mains libres : l'appli t'écoute dès qu'Awa a fini de parler</label>
+  <label><input type="checkbox" id="hf" style="width:auto;min-height:0" ${chat.handsfree ? 'checked' : ''}> Mains libres : l'appli t'écoute dès que ${L.persona} a fini de parler</label>
   <div id="log" style="display:grid;gap:10px;margin:16px 0"></div>
   <div class="card"><p id="state" class="mute" style="margin:0 0 8px"></p>
   <div class="row" style="margin:0"><button class="rec" id="talk" ${ready ? '' : 'disabled'}>🎙 Parler</button><button class="primary" id="end" ${chat.turns.length ? '' : 'disabled'}>Terminer et voir le bilan</button><button id="restart">Recommencer</button></div>
@@ -442,7 +459,7 @@ function viewChat() {
   const handle = async blob => {
     tb.textContent = '🎙 Parler'; tb.classList.remove('live');
     if (!blob) { state('Je ne t\'ai pas entendu. Appuie sur Parler quand tu es prêt.'); return; }
-    state('Awa t\'écoute…'); tb.disabled = true;
+    state(L.persona + ' t\'écoute…'); tb.disabled = true;
     try { const heard = await stt(blob); if (heard.trim()) await turn(heard); else state("Je n'ai rien compris, réessaie."); }
     catch (e) { toast(e.message); state(''); }
     tb.disabled = false;
@@ -465,17 +482,17 @@ function drawLog() {
     ${t.bot ? `<div class="card" style="max-width:95%">
       <div class="phrase"><button aria-label="Réécouter" data-replay="${i}">🔊</button><div><div class="wo">${esc(t.bot.wo)}</div>
       <details><summary>Traduction</summary><div class="fr">${esc(t.bot.fr)}</div></details></div></div>
-      <details><summary>Corriger Awa</summary><p class="mute">Un Sénégalais t'a dit que ce n'est pas naturel ? Note la bonne version : Awa s'en souviendra.</p>
-        <label for="fx${i}">Bonne version en wolof</label><input id="fx${i}" value="${esc(t.bot.wo)}">
+      <details><summary>Corriger ${L.persona}</summary><p class="mute">Un locuteur natif t'a dit que ce n'est pas naturel ? Note la bonne version : ${L.persona} s'en souviendra.</p>
+        <label for="fx${i}">Bonne version en ${L.name}</label><input id="fx${i}" value="${esc(t.bot.wo)}">
         <label for="fn${i}">Remarque (facultatif)</label><input id="fn${i}" placeholder="ex. on dit plutôt… au bureau">
-        <div class="row"><button class="go" data-fix="${i}">Enregistrer la correction</button></div></details></div>` : '<div class="card mute">Awa réfléchit…</div>'}`).join('')
-    : '<p class="mute">Dis bonjour à Awa pour commencer, par exemple « Salaam aleekum ».</p>';
+        <div class="row"><button class="go" data-fix="${i}">Enregistrer la correction</button></div></details></div>` : `<div class="card mute">${L.persona} réfléchit…</div>`}`).join('')
+    : `<p class="mute">Dis bonjour à ${L.persona} pour commencer, par exemple « ${L.greet} ».</p>`;
   log.querySelectorAll('[data-replay]').forEach(b => b.onclick = async () => { const t = chat.turns[b.dataset.replay]; b.disabled = true; try { t.audio ||= await tts(t.bot.wo, false); await playBlob(t.audio); } catch (e) { toast(e.message); } b.disabled = false; });
   log.querySelectorAll('[data-fix]').forEach(b => b.onclick = () => {
     const i = b.dataset.fix, t = chat.turns[i], right = $('#fx' + i).value.trim();
     if (!right || right === t.bot.wo) return toast('Modifie la phrase avant d\'enregistrer.');
-    fixes.push({ wrong: t.bot.wo, right, note: $('#fn' + i).value.trim() }); store.set('fixes', fixes);
-    t.bot.wo = right; t.audio = null; drawLog(); toast('Merci ! Awa retiendra cette correction.');
+    fixes.push({ wrong: t.bot.wo, right, note: $('#fn' + i).value.trim() }); store.set(K('fixes'), fixes);
+    t.bot.wo = right; t.audio = null; drawLog(); toast('Merci ! ' + L.persona + ' retiendra cette correction.');
   });
   const end = $('#end'); if (end) end.disabled = !chat.turns.some(t => t.bot);
   if (chat.turns.length) log.lastElementChild?.scrollIntoView?.({ block: 'nearest' });
@@ -485,7 +502,7 @@ async function turn(text) {
   try {
     t.bot = await gemini(text); drawLog();
     days[today()] = (days[today()] || 0) + 1; save();
-    chat.state?.('Awa parle…');
+    chat.state?.(L.persona + ' parle…');
     t.audio = await tts(t.bot.wo, false); await playBlob(t.audio, settings.slow ? 0.85 : 1);
     chat.state?.('');
     if (chat.handsfree) chat.listen?.();
@@ -493,7 +510,7 @@ async function turn(text) {
 }
 async function showDebrief() {
   stopAuto();
-  const box = $('#bilan'); box.innerHTML = '<div class="card" style="margin-top:14px">Awa prépare ton bilan…</div>';
+  const box = $('#bilan'); box.innerHTML = `<div class="card" style="margin-top:14px">${L.persona} prépare ton bilan…</div>`;
   try {
     const b = await debrief();
     const cs = Array.isArray(b.corrections) ? b.corrections.slice(0, 5) : [];
@@ -513,7 +530,7 @@ function viewSettings() {
   app.innerHTML = `<h1>Réglages</h1>
   <div class="card">
     <h2 style="margin-top:0">1. Ta clé ElevenLabs (gratuite)</h2>
-    <p>Elle sert à la voix wolof et à la correction de ta prononciation. Elle reste sur cet appareil.</p>
+    <p>Elle sert à la voix ${L.name} et à la correction de ta prononciation. Elle reste sur cet appareil.</p>
     <ol><li>Crée un compte gratuit sur <a href="https://elevenlabs.io/app/sign-up" target="_blank" rel="noopener">elevenlabs.io</a>.</li>
     <li>Va dans <a href="https://elevenlabs.io/app/settings/api-keys" target="_blank" rel="noopener">Developers › API Keys</a> et crée une clé avec l'accès « Text to Speech », « Speech to Text » et « Voices ».</li>
     <li>Colle-la ici.</li></ol>
@@ -523,8 +540,8 @@ function viewSettings() {
   <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0">2. La voix</h2>
     <p>Voix actuelle : <b id="vname">${esc(settings.voiceName)}</b></p>
-    <p class="mute">Cherche une voix féminine jeune qui parle wolof. Écoute l'extrait puis choisis.</p>
-    <div class="row"><button id="find">🔎 Voix féminines wolof</button><button id="findAll">Toutes les voix wolof</button><button id="mineV">Mes voix</button></div>
+    <p class="mute">Cherche une voix féminine jeune qui parle ${L.name}. Écoute l'extrait puis choisis.</p>
+    <div class="row"><button id="find">🔎 Voix féminines ${L.name}</button><button id="findAll">Toutes les voix ${L.name}</button><button id="mineV">Mes voix</button></div>
     <div class="voices" id="voices"></div>
     <label for="vid">Ou colle l'identifiant d'une voix</label><input id="vid" placeholder="ID de voix ElevenLabs">
     <div class="row"><button id="setV">Utiliser cet identifiant</button><button id="test">🔊 Tester : « Na nga def ? »</button></div>
@@ -537,8 +554,8 @@ function viewSettings() {
     <div class="row"><button class="go" id="saveG">Enregistrer</button></div>
   </div>
   <div class="card" style="margin-top:14px">
-    <h2 style="margin-top:0">Corrections apprises par Awa (${fixes.length})</h2>
-    ${fixes.length ? fixes.map((f, i) => `<div class="voice" style="border-top:1px solid var(--line);padding:8px 0"><div><s class="mute">${esc(f.wrong)}</s><br><b>${esc(f.right)}</b>${f.note ? `<br><small class="mute">${esc(f.note)}</small>` : ''}</div><button data-unfix="${i}">Supprimer</button></div>`).join('') : '<p class="mute">Aucune pour l\'instant. Utilise « Corriger Awa » dans la conversation.</p>'}
+    <h2 style="margin-top:0">Corrections apprises par ${L.persona} (${fixes.length})</h2>
+    ${fixes.length ? fixes.map((f, i) => `<div class="voice" style="border-top:1px solid var(--line);padding:8px 0"><div><s class="mute">${esc(f.wrong)}</s><br><b>${esc(f.right)}</b>${f.note ? `<br><small class="mute">${esc(f.note)}</small>` : ''}</div><button data-unfix="${i}">Supprimer</button></div>`).join('') : '<p class="mute">Aucune pour l\'instant. Utilise « Corriger ${L.persona} » dans la conversation.</p>'}
   </div>
   <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0">4. Confort</h2>
@@ -558,11 +575,11 @@ function viewSettings() {
   $('#slow').onchange = e => { settings.slow = e.target.checked; save(); };
   $('#auto').onchange = e => { settings.auto = e.target.checked; save(); };
   $('#dl').onclick = downloadAll;
-  app.querySelectorAll('[data-unfix]').forEach(b => b.onclick = () => { fixes.splice(+b.dataset.unfix, 1); store.set('fixes', fixes); viewSettings(); });
+  app.querySelectorAll('[data-unfix]').forEach(b => b.onclick = () => { fixes.splice(+b.dataset.unfix, 1); store.set(K('fixes'), fixes); viewSettings(); });
   let armed = false;
   $('#reset').onclick = e => { if (!armed) { armed = true; e.target.textContent = 'Confirmer : tout effacer ?'; return; } prog = {}; hist = []; days = {}; save(); toast('Progression remise à zéro.'); viewSettings(); };
 }
-function setVoice(id, name) { settings.voice = id; settings.voiceName = name; save(); $('#vname').textContent = name; toast('Voix choisie : ' + name); }
+function setVoice(id, name) { settings.voice = id; settings.voiceName = name; if (L.code === 'wo') settings.voiceWo = { id, name }; else store.set(K('voice'), { id, name }); save(); $('#vname').textContent = name; toast('Voix choisie : ' + name); }
 async function api(path, opt = {}) {
   if (!settings.key) throw new Error("Enregistre d'abord ta clé API.");
   const r = await fetch(API + path, { ...opt, headers: { 'xi-api-key': settings.key, ...(opt.headers || {}) } });
@@ -572,9 +589,9 @@ async function api(path, opt = {}) {
 async function findVoices(f) {
   const box = $('#voices'); box.innerHTML = '<p class="mute">Recherche…</p>';
   try {
-    const q = new URLSearchParams({ page_size: '30', language: 'wo', ...f });
+    const q = new URLSearchParams({ page_size: '30', language: L.tts, ...f });
     const { voices = [] } = await api('/shared-voices?' + q);
-    if (!voices.length) { box.innerHTML = '<p class="mute">Aucune voix trouvée avec ces filtres. Essaie « Toutes les voix wolof ».</p>'; return; }
+    if (!voices.length) { box.innerHTML = '<p class="mute">Aucune voix trouvée avec ces filtres. Essaie « Toutes les voix ' + L.name + ' ».</p>'; return; }
     box.innerHTML = voices.map((v, i) => `<div class="card voice"><div><b>${esc(v.name)}</b><br><small class="mute">${esc([v.gender, v.age, v.accent, v.descriptive || v.description].filter(Boolean).join(' · ').slice(0, 120))}</small></div>
       <div class="row" style="margin:0">${v.preview_url ? `<button data-prev="${i}">▶ Extrait</button>` : ''}<button class="go" data-pick="${i}">Choisir</button></div></div>`).join('');
     box.querySelectorAll('[data-prev]').forEach(b => b.onclick = () => { player.pause(); player = new Audio(voices[b.dataset.prev].preview_url); player.play().catch(() => toast('Extrait indisponible.')); });
@@ -604,11 +621,18 @@ async function downloadAll() {
 }
 
 // ---------- Navigation ----------
+function viewLang() {
+  app.innerHTML = `<section class="hero" style="grid-template-columns:minmax(0,1fr)"><div><h1>Quelle langue veux-tu apprendre ?</h1><p class="mute">Tu pourras changer à tout moment avec le bouton de langue en haut. Chaque langue garde sa propre progression.</p></div></section>
+  <div class="grid">${Object.values(LANGS).map(x => `<button class="card lesson" data-lang="${x.code}" style="text-align:left;display:block;min-height:120px"><small>${x.code === 'wo' ? 'Langue la plus parlée au Sénégal' : 'Langue des Peuls (Fuuta, Djolof)'}${x.beta ? ' · bêta' : ''}</small><h3 style="font-size:26px">${x.Name}</h3><small>${x.lessons.length} leçons · conversation avec ${x.persona}</small></button>`).join('')}</div>`;
+  app.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => { settings.lang = b.dataset.lang; save(); location.hash = '#accueil'; location.reload(); });
+}
 function route() {
   flowId++; try { player.pause(); speechSynthesis.cancel(); } catch {}
   if (vad) { clearInterval(vad); vad = null; }
   if (rec) { try { stopRec(); } catch {} }
   const h = location.hash.slice(1) || 'accueil';
+  const lb = $('#langBtn'); if (lb) lb.textContent = L.Name + ' ⇄';
+  if (h === 'langue' || !settings.lang) { if (!settings.lang && h !== 'langue') { location.hash = '#langue'; return; } viewLang(); window.scrollTo(0, 0); return; }
   document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + h));
   if (h === 'seance') renderCard();
   else if (h === 'lecons') viewLessons();
