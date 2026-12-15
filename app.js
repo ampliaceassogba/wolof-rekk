@@ -24,8 +24,10 @@ const K = k => L.pfx + k; // chaque langue garde sa propre progression
 let prog = store.get(K('prog'), {});        // id -> {box, due, n, last}
 let hist = store.get(K('hist'), []);        // derniers scores (0..1)
 let days = store.get(K('days'), {});        // 'AAAA-MM-JJ' -> nb d'exercices
-if (L.code !== 'wo') { const v = store.get(K('voice'), null); settings.voice = v?.id || DEFAULT_VOICE.id; settings.voiceName = v?.name || DEFAULT_VOICE.name; }
-else if (settings.voiceWo) { settings.voice = settings.voiceWo.id; settings.voiceName = settings.voiceWo.name; }
+// Voix séparée pour chaque langue (clé wr-voice-wo / wr-voice-ff), jamais mélangée dans les réglages communs.
+const VKEY = 'voice-' + L.code;
+let voice = store.get(VKEY, null) || (L.code === 'wo' && settings.voiceWo) || { id: DEFAULT_VOICE.id, name: DEFAULT_VOICE.name };
+delete settings.voice; delete settings.voiceName; delete settings.voiceWo;
 const save = () => { store.set('settings', settings); store.set(K('prog'), prog); store.set(K('hist'), hist); store.set(K('days'), days); };
 
 const $ = s => document.querySelector(s);
@@ -80,17 +82,19 @@ const audioGet = k => idb('readonly', s => s.get(k)).catch(() => null);
 const audioPut = (k, v) => idb('readwrite', s => s.put(v, k)).catch(() => null);
 
 function apiErr(r, body) {
+  const perm = (body.match(/permission (\w+)/) || [])[1];
+  if (perm) return `Ta clé ElevenLabs n'a pas l'autorisation « ${perm} ». Sur elevenlabs.io › Developers › API Keys, modifie ta clé et mets « Voices » et « User » sur « Read » (ou « Access »), puis réessaie.`;
   if (r.status === 401) return 'Clé API refusée. Vérifie-la dans Réglages.';
   if (r.status === 429 || /quota/i.test(body)) return 'Quota gratuit ElevenLabs épuisé pour ce mois. Passe en mode « je compare moi-même ».';
   return 'Erreur ElevenLabs (' + r.status + ') : ' + body.slice(0, 160);
 }
 async function tts(text, keep = true) {
-  const key = settings.voice + '|' + text;
+  const key = voice.id + '|' + text;
   const cached = keep ? await audioGet(key) : null;
   if (cached) return cached;
   if (!settings.key) throw new Error('Ajoute ta clé ElevenLabs dans Réglages pour entendre la voix ' + L.name + '.');
   if (!navigator.onLine) throw new Error('Pas de connexion : ce son n\'a pas encore été téléchargé.');
-  const r = await fetch(`${API}/text-to-speech/${settings.voice}?output_format=mp3_44100_128`, {
+  const r = await fetch(`${API}/text-to-speech/${voice.id}?output_format=mp3_44100_128`, {
     method: 'POST', headers: { 'xi-api-key': settings.key, 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, model_id: 'eleven_v4', language_code: L.tts, voice_settings: { stability: 0.45, similarity_boost: 0.8 } })
   });
@@ -583,12 +587,13 @@ function viewSettings() {
   </div>
   <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0">2. La voix</h2>
-    <p>Voix actuelle : <b id="vname">${esc(settings.voiceName)}</b></p>
+    <p>Voix actuelle : <b id="vname">${esc(voice.name)}</b></p>
     <p class="mute">Cherche une voix féminine jeune qui parle ${L.name}. Écoute l'extrait puis choisis.</p>
     <div class="row"><button id="find">🔎 Voix féminines ${L.name}</button><button id="findAll">Toutes les voix ${L.name}</button><button id="mineV">Mes voix</button></div>
     <div class="voices" id="voices"></div>
+    <p class="mute">Tu peux aussi parcourir la <a href="https://elevenlabs.io/app/voice-library?language=${L.tts}&gender=female" target="_blank" rel="noopener">bibliothèque de voix ElevenLabs</a>, ajouter une voix à ton compte, puis copier son identifiant (« Voice ID ») ici.</p>
     <label for="vid">Ou colle l'identifiant d'une voix</label><input id="vid" placeholder="ID de voix ElevenLabs">
-    <div class="row"><button id="setV">Utiliser cet identifiant</button><button id="test">🔊 Tester : « Na nga def ? »</button></div>
+    <div class="row"><button id="setV">Utiliser cet identifiant</button><button id="test">🔊 Tester : « ${esc(L.hello)} »</button></div>
   </div>
   <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0">3. Clé Gemini (pour la conversation libre, gratuite)</h2>
@@ -599,7 +604,7 @@ function viewSettings() {
   </div>
   <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0">Corrections apprises par ${L.persona} (${fixes.length})</h2>
-    ${fixes.length ? fixes.map((f, i) => `<div class="voice" style="border-top:1px solid var(--line);padding:8px 0"><div><s class="mute">${esc(f.wrong)}</s><br><b>${esc(f.right)}</b>${f.note ? `<br><small class="mute">${esc(f.note)}</small>` : ''}</div><button data-unfix="${i}">Supprimer</button></div>`).join('') : '<p class="mute">Aucune pour l\'instant. Utilise « Corriger ${L.persona} » dans la conversation.</p>'}
+    ${fixes.length ? fixes.map((f, i) => `<div class="voice" style="border-top:1px solid var(--line);padding:8px 0"><div><s class="mute">${esc(f.wrong)}</s><br><b>${esc(f.right)}</b>${f.note ? `<br><small class="mute">${esc(f.note)}</small>` : ''}</div><button data-unfix="${i}">Supprimer</button></div>`).join('') : '<p class="mute">Aucune pour l\'instant. Utilise « Corriger ' + L.persona + ' » dans la conversation.</p>'}
   </div>
   <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0">4. Confort</h2>
@@ -615,7 +620,7 @@ function viewSettings() {
   $('#findAll').onclick = () => findVoices({});
   $('#mineV').onclick = myVoices;
   $('#setV').onclick = () => { const v = $('#vid').value.trim(); if (v) setVoice(v, 'Voix ' + v.slice(0, 6)); };
-  $('#test').onclick = e => speak('Na nga def?', e.currentTarget);
+  $('#test').onclick = e => speak(L.hello.replace(' ?', '?'), e.currentTarget);
   $('#slow').onchange = e => { settings.slow = e.target.checked; save(); };
   $('#auto').onchange = e => { settings.auto = e.target.checked; save(); };
   $('#dl').onclick = downloadAll;
@@ -623,7 +628,7 @@ function viewSettings() {
   let armed = false;
   $('#reset').onclick = e => { if (!armed) { armed = true; e.target.textContent = 'Confirmer : tout effacer ?'; return; } prog = {}; hist = []; days = {}; save(); toast('Progression remise à zéro.'); viewSettings(); };
 }
-function setVoice(id, name) { settings.voice = id; settings.voiceName = name; if (L.code === 'wo') settings.voiceWo = { id, name }; else store.set(K('voice'), { id, name }); save(); $('#vname').textContent = name; toast('Voix choisie : ' + name); }
+function setVoice(id, name) { voice = { id, name }; store.set(VKEY, voice); save(); $('#vname').textContent = name; toast('Voix choisie : ' + name); }
 async function api(path, opt = {}) {
   if (!settings.key) throw new Error("Enregistre d'abord ta clé API.");
   const r = await fetch(API + path, { ...opt, headers: { 'xi-api-key': settings.key, ...(opt.headers || {}) } });
