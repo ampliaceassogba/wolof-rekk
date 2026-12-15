@@ -75,9 +75,9 @@ function apiErr(r, body) {
   if (r.status === 429 || /quota/i.test(body)) return 'Quota gratuit ElevenLabs épuisé pour ce mois. Passe en mode « je compare moi-même ».';
   return 'Erreur ElevenLabs (' + r.status + ') : ' + body.slice(0, 160);
 }
-async function tts(text) {
+async function tts(text, keep = true) {
   const key = settings.voice + '|' + text;
-  const cached = await audioGet(key);
+  const cached = keep ? await audioGet(key) : null;
   if (cached) return cached;
   if (!settings.key) throw new Error('Ajoute ta clé ElevenLabs dans Réglages pour entendre la voix wolof.');
   if (!navigator.onLine) throw new Error('Pas de connexion : ce son n\'a pas encore été téléchargé.');
@@ -87,7 +87,7 @@ async function tts(text) {
   });
   if (!r.ok) throw new Error(apiErr(r, await r.text()));
   const blob = await r.blob();
-  await audioPut(key, blob);
+  if (keep) await audioPut(key, blob);
   return blob;
 }
 let player = new Audio();
@@ -159,7 +159,7 @@ function viewHome() {
     <div>
       <h1>Na nga def ? Prêt pour ta séance de wolof ?</h1>
       <p class="mute">Écoute, répète à voix haute, l'appli te corrige et adapte la suite à ton niveau.</p>
-      <div class="row"><a class="btn primary" href="#seance">▶ Commencer la séance</a><a class="btn" style="background:transparent;color:#fff;border-color:#fff" href="#lecon-${next.id}">Voir la leçon « ${esc(next.titre)} »</a></div>
+      <div class="row"><a class="btn primary" href="#seance">▶ Commencer la séance</a><a class="btn" style="background:transparent;color:#fff;border-color:#fff" href="#conversation">💬 Parler avec Awa</a><a class="btn" style="background:transparent;color:#fff;border-color:#fff" href="#lecon-${next.id}">Voir la leçon « ${esc(next.titre)} »</a></div>
     </div>
     <div class="lvl">
       <span class="mute">Ton niveau</span><b>${esc(lv.name)}</b>
@@ -267,6 +267,83 @@ function renderEnd() {
   $('#again').onclick = () => { session = null; startSession(); };
 }
 
+
+// ---------- Conversation libre (Gemini écrit, ElevenLabs écoute et parle) ----------
+const SCENES = {
+  libre: 'Conversation libre et amicale entre collègues ou voisins.',
+  marche: "Tu es une vendeuse au marché Sandaga à Dakar. L'apprenant veut acheter et marchander.",
+  taxi: "Tu es une chauffeuse de taxi à Dakar. L'apprenant négocie le prix et donne la direction.",
+  bureau: "Tu es une collègue de bureau sénégalaise. Vous parlez du travail, des réunions, de la journée.",
+  famille: "Tu es une voisine sénégalaise accueillante qui prend des nouvelles de l'apprenant et de sa famille."
+};
+let chat = { scene: 'libre', turns: [] };
+async function gemini(userText) {
+  const lv = level();
+  const known = ALL.filter(p => (prog[p.id]?.box || 0) >= 1).map(p => p.wo).slice(-40).join(' | ');
+  const sys = `Tu es Awa, une jeune Sénégalaise de Dakar, chaleureuse, qui aide un Béninois francophone vivant et travaillant au Sénégal à pratiquer le wolof à l'oral.
+Situation : ${SCENES[chat.scene]}
+Niveau de l'apprenant : ${lv.name} (${lv.pct} % du parcours). Phrases qu'il connaît déjà : ${known || 'les salutations de base'}.
+Règles :
+- Réponds en wolof urbain de Dakar, orthographe officielle (CLAD), avec des phrases courtes adaptées à son niveau (1 ou 2 phrases au début, plus longues s'il progresse). Termine souvent par une question pour relancer.
+- L'apprenant peut parler wolof, ou français quand il ne sait pas. Sa phrase vient d'une transcription automatique et peut contenir des erreurs de reconnaissance.
+- Réponds UNIQUEMENT en JSON : {"correction": "si sa phrase wolof avait une erreur : la bonne version + explication courte en français ; s'il a parlé français : comment le dire en wolof ; sinon chaîne vide", "wo": "ta réponse en wolof", "fr": "traduction française de ta réponse", "construction": "1 ou 2 phrases en français expliquant comment ta réponse est construite (pronoms, mise en relief, négation…)"}`;
+  const contents = chat.turns.flatMap(t => [{ role: 'user', parts: [{ text: t.user }] }, { role: 'model', parts: [{ text: JSON.stringify(t.bot) }] }]);
+  contents.push({ role: 'user', parts: [{ text: userText }] });
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${settings.gmodel || 'gemini-flash-latest'}:generateContent`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.gkey },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: { responseMimeType: 'application/json', temperature: 0.8 } })
+  });
+  const body = await r.text();
+  if (!r.ok) throw new Error(r.status === 429 ? 'Limite gratuite Gemini atteinte pour le moment, réessaie dans une minute.' : r.status === 400 || r.status === 403 ? 'Clé Gemini refusée ou modèle indisponible (' + r.status + '). Vérifie Réglages.' : 'Erreur Gemini ' + r.status);
+  const txt = JSON.parse(body).candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '{}';
+  const j = JSON.parse(txt.replace(/^```(json)?|```$/g, ''));
+  return { correction: j.correction || '', wo: j.wo || '', fr: j.fr || '', construction: j.construction || '' };
+}
+function viewChat() {
+  const ready = settings.key && settings.gkey;
+  app.innerHTML = `<div class="practice"><h1>Conversation avec Awa</h1>
+  ${ready ? '' : `<p class="warn">Il faut ta clé ElevenLabs et ta clé Gemini gratuite dans <a href="#reglages">Réglages</a>.</p>`}
+  <label for="scene">Situation</label><select id="scene">${Object.keys(SCENES).map(k => `<option value="${k}" ${k === chat.scene ? 'selected' : ''}>${{ libre: 'Discussion libre', marche: 'Au marché', taxi: 'En taxi', bureau: 'Au bureau', famille: 'Chez la voisine' }[k]}</option>`).join('')}</select>
+  <div id="log" style="display:grid;gap:10px;margin:16px 0"></div>
+  <div class="card"><div class="row" style="margin:0"><button class="rec" id="talk" ${ready ? '' : 'disabled'}>🎙 Parler</button><button id="restart">Nouvelle conversation</button></div>
+  <label for="typed">Ou écris (wolof ou français)</label><div class="row" style="margin:0;flex-wrap:nowrap"><input id="typed" placeholder="Na nga def ?"><button class="go" id="send" ${ready ? '' : 'disabled'}>Envoyer</button></div>
+  <p class="mute" style="margin-top:8px">Chaque échange utilise environ 100 à 200 crédits ElevenLabs.</p></div></div>`;
+  drawLog();
+  $('#scene').onchange = e => { chat = { scene: e.target.value, turns: [] }; drawLog(); };
+  $('#restart').onclick = () => { chat = { scene: chat.scene, turns: [] }; drawLog(); };
+  $('#send').onclick = () => { const v = $('#typed').value.trim(); if (v) { $('#typed').value = ''; turn(v); } };
+  $('#typed').onkeydown = e => { if (e.key === 'Enter') $('#send').click(); };
+  const tb = $('#talk');
+  tb.onclick = async () => {
+    if (!rec) { try { await startRec(); tb.textContent = '⏹ Envoyer'; tb.classList.add('live'); } catch { toast("Impossible d'accéder au micro."); } return; }
+    const blob = await stopRec(); tb.textContent = '🎙 Parler'; tb.classList.remove('live');
+    tb.disabled = true;
+    try { const heard = await stt(blob); if (heard.trim()) await turn(heard); else toast("Je n'ai rien entendu, réessaie."); }
+    catch (e) { toast(e.message); }
+    tb.disabled = false;
+  };
+}
+function drawLog() {
+  const log = $('#log'); if (!log) return;
+  log.innerHTML = chat.turns.length ? chat.turns.map((t, i) => `
+    <div class="card" style="justify-self:end;max-width:90%;background:var(--green2)">${esc(t.user)}</div>
+    ${t.bot ? `<div class="card" style="max-width:95%">
+      ${t.bot.correction ? `<p class="note"><b>Correction :</b> ${esc(t.bot.correction)}</p>` : ''}
+      <div class="phrase" style="margin-top:8px"><button aria-label="Écouter" data-replay="${i}">🔊</button><div><div class="wo">${esc(t.bot.wo)}</div><div class="fr">${esc(t.bot.fr)}</div></div></div>
+      ${t.bot.construction ? `<details><summary>Comment c'est construit</summary><p>${esc(t.bot.construction)}</p></details>` : ''}</div>` : '<div class="card mute">Awa réfléchit…</div>'}`).join('')
+    : '<p class="mute">Dis bonjour à Awa pour commencer, par exemple « Salaam aleekum ».</p>';
+  log.querySelectorAll('[data-replay]').forEach(b => b.onclick = async () => { const t = chat.turns[b.dataset.replay]; b.disabled = true; try { t.audio ||= await tts(t.bot.wo, false); await playBlob(t.audio); } catch (e) { toast(e.message); } b.disabled = false; });
+  if (chat.turns.length) log.lastElementChild?.scrollIntoView?.({ block: 'nearest' });
+}
+async function turn(text) {
+  const t = { user: text, bot: null }; chat.turns.push(t); drawLog();
+  try {
+    t.bot = await gemini(text); drawLog();
+    days[today()] = (days[today()] || 0) + 1; save();
+    t.audio = await tts(t.bot.wo, false); await playBlob(t.audio, settings.slow ? 0.85 : 1);
+  } catch (e) { if (!t.bot) chat.turns.pop(); drawLog(); toast(e.message); }
+}
+
 // ---------- Réglages ----------
 function viewSettings() {
   app.innerHTML = `<h1>Réglages</h1>
@@ -289,13 +366,21 @@ function viewSettings() {
     <div class="row"><button id="setV">Utiliser cet identifiant</button><button id="test">🔊 Tester : « Na nga def ? »</button></div>
   </div>
   <div class="card" style="margin-top:14px">
-    <h2 style="margin-top:0">3. Confort</h2>
+    <h2 style="margin-top:0">3. Clé Gemini (pour la conversation libre, gratuite)</h2>
+    <ol><li>Va sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a> avec ton compte Google.</li><li>Clique sur « Create API key », puis copie-la ici.</li></ol>
+    <label for="gkey">Clé Gemini</label><input id="gkey" type="password" autocomplete="off" value="${esc(settings.gkey || '')}" placeholder="AIza…">
+    <label for="gmodel">Modèle (laisser tel quel)</label><input id="gmodel" value="${esc(settings.gmodel || 'gemini-flash-latest')}">
+    <div class="row"><button class="go" id="saveG">Enregistrer</button></div>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <h2 style="margin-top:0">4. Confort</h2>
     <label><input type="checkbox" id="slow" style="width:auto;min-height:0" ${settings.slow ? 'checked' : ''}> Toujours parler plus lentement</label>
     <div class="row"><button id="dl">⬇ Télécharger tous les sons pour le hors-ligne</button></div>
     <p class="mute" id="dlinfo">Utilise environ ${ALL.reduce((s, p) => s + p.wo.length, 0)} caractères de ton quota gratuit, une seule fois.</p>
     <div class="row"><button id="reset">Remettre ma progression à zéro</button></div>
   </div>`;
   $('#saveKey').onclick = () => { settings.key = $('#key').value.trim(); save(); toast(settings.key ? 'Clé enregistrée.' : 'Clé effacée.'); if (settings.key) findVoices({ gender: 'female' }); };
+  $('#saveG').onclick = () => { settings.gkey = $('#gkey').value.trim(); settings.gmodel = $('#gmodel').value.trim() || 'gemini-flash-latest'; save(); toast('Clé Gemini enregistrée.'); };
   $('#find').onclick = () => findVoices({ gender: 'female' });
   $('#findAll').onclick = () => findVoices({});
   $('#mineV').onclick = myVoices;
@@ -354,6 +439,7 @@ function route() {
   if (h === 'seance') renderCard();
   else if (h === 'lecons') viewLessons();
   else if (h === 'reglages') viewSettings();
+  else if (h === 'conversation') viewChat();
   else if (h.startsWith('lecon-')) viewLesson(h.slice(6));
   else { session = null; viewHome(); }
   window.scrollTo(0, 0);
