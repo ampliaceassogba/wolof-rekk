@@ -67,3 +67,4 @@ input,select{font:inherit;font-size:16px;width:100%;padding:11px 12px;border-rad
 .warn{background:light-dark(#fff6c2,#3a3510);border-radius:14px;padding:12px 14px;margin:0 0 16px}
 .self{display:flex;flex-wrap:wrap;gap:8px}
 @media(max-width:700px){.hero{grid-template-columns:minmax(0,1fr)}nav a{padding:8px 9px}}
+.card.now{outline:3px solid var(--yellow);box-shadow:0 0 0 6px rgba(253,239,66,.25)}

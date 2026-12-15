@@ -100,6 +100,22 @@ async function speak(text, btn) {
   catch (e) { toast(e.message); }
   finally { if (btn) btn.disabled = false; }
 }
+// Voix française du téléphone/ordi (gratuite, hors ligne) pour les consignes et traductions.
+function sayFr(text) {
+  return new Promise(ok => {
+    if (!('speechSynthesis' in window)) return ok();
+    const u = new SpeechSynthesisUtterance(text); u.lang = 'fr-FR'; u.rate = 1;
+    const v = speechSynthesis.getVoices().find(v => v.lang.startsWith('fr')); if (v) u.voice = v;
+    const t = setTimeout(ok, 1500 + text.length * 120); u.onend = u.onerror = () => { clearTimeout(t); ok(); };
+    speechSynthesis.cancel(); speechSynthesis.speak(u);
+  });
+}
+const wait = ms => new Promise(r => setTimeout(r, ms));
+let flowId = 0; // change à chaque écran : arrête les lectures automatiques en cours
+const auto = () => settings.auto !== false;
+// Mots seuls à prononcer dans la décomposition (on saute les suffixes comme « -y »).
+const wordsOf = p => p.mots.map(([w]) => w.replace(/\(.*?\)/g, '').trim()).filter(w => w && !/^-|-$/.test(w)).map(w => w.replace(/-/g, '')).filter(w => norm(w) !== norm(p.wo));
+
 async function stt(blob) {
   const f = new FormData();
   f.append('model_id', 'scribe_v2');
@@ -179,12 +195,38 @@ function viewLessons() { app.innerHTML = `<h1>Toutes les leçons</h1><p class="m
 function viewLesson(id) {
   const l = LESSONS.find(x => x.id === id); if (!l) return viewHome();
   app.innerHTML = `<p><a href="#lecons">← Leçons</a></p><h1>${esc(l.titre)}</h1><p>${esc(l.intro)}</p>
-  <div class="row"><button class="primary" id="drill">▶ Pratiquer cette leçon</button></div>
-  <div style="display:grid;gap:12px">${l.phrases.map(p => `
-    <div class="card"><div class="phrase"><button aria-label="Écouter" data-say="${esc(p.id)}">🔊</button><div><div class="wo">${esc(p.wo)}</div><div class="fr">${esc(p.fr)}</div></div></div>
+  <div class="row"><button class="primary" id="guide">⏸ Pause</button><button id="drill">🎙 Passer à la pratique orale</button></div>
+  <div style="display:grid;gap:12px">${l.phrases.map((p, i) => `
+    <div class="card" id="ph${i}"><div class="phrase"><button aria-label="Écouter" data-say="${esc(p.id)}">🔊</button><div><div class="wo">${esc(p.wo)}</div><div class="fr">${esc(p.fr)}</div></div></div>
     <details><summary>Comment la phrase est construite</summary>${phraseBlock(p)}</details></div>`).join('')}</div>`;
-  app.querySelectorAll('[data-say]').forEach(b => b.onclick = () => speak(byId[b.dataset.say].wo, b));
-  $('#drill').onclick = () => startSession(l.phrases.slice());
+  const gb = $('#guide'); let pos = 0, running = false;
+  const run = async () => {
+    const my = ++flowId; running = true; gb.textContent = '⏸ Pause';
+    if (pos === 0) { await sayFr('Leçon : ' + l.titre + '. Écoute, puis répète à voix haute.'); }
+    for (; pos < l.phrases.length; pos++) {
+      const p = l.phrases[pos], card = $('#ph' + pos);
+      if (my !== flowId) return;
+      app.querySelectorAll('.card.now').forEach(c => c.classList.remove('now'));
+      card.classList.add('now'); card.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+      try {
+        await sayFr(p.fr); if (my !== flowId) return;
+        await playBlob(await tts(p.wo)); await wait(500);
+        for (const w of wordsOf(p)) { if (my !== flowId) return; await playBlob(await tts(w)); await wait(350); }
+        if (my !== flowId) return;
+        await playBlob(await tts(p.wo), 0.85);
+        card.querySelector('details').open = true;
+        await wait(1800 + p.wo.length * 60); // le temps de répéter à voix haute
+      } catch (e) { toast(e.message); running = false; gb.textContent = '▶ Reprendre'; return; }
+    }
+    if (my !== flowId) return;
+    running = false; pos = 0;
+    await sayFr('Maintenant, à toi de parler.');
+    if (my === flowId) startSession(l.phrases.slice());
+  };
+  gb.onclick = () => { if (running) { flowId++; player.pause(); speechSynthesis?.cancel(); running = false; gb.textContent = '▶ Reprendre'; } else run(); };
+  app.querySelectorAll('[data-say]').forEach(b => b.onclick = () => { flowId++; running = false; gb.textContent = '▶ Reprendre'; speak(byId[b.dataset.say].wo, b); });
+  $('#drill').onclick = () => { flowId++; startSession(l.phrases.slice()); };
+  if (auto()) run(); else gb.textContent = '▶ Écoute guidée';
 }
 
 // ---------- Séance ----------
@@ -211,22 +253,36 @@ function renderCard() {
     </div>
     <div class="row"><button id="skip">Passer</button><a class="btn" href="#accueil">Arrêter</a></div>
   </div>`;
-  let mine = null;
-  const listen = $('#listen'); if (listen) { listen.onclick = () => speak(p.wo, listen); speak(p.wo); }
-  $('#skip').onclick = () => { session.i++; renderCard(); };
+  let mine = null; const my = ++flowId; session.tries = 0;
+  const listen = $('#listen'); if (listen) listen.onclick = () => speak(p.wo, listen);
+  $('#skip').onclick = () => { flowId++; stopAuto(); session.i++; renderCard(); };
   $('#mine').onclick = () => mine && playBlob(mine);
   const rb = $('#rec');
-  rb.onclick = async () => {
-    if (!rec) {
-      try { await startRec(); rb.textContent = '⏹ Arrêter'; rb.classList.add('live'); }
-      catch { toast("Impossible d'accéder au micro. Autorise-le dans ton navigateur."); }
-      return;
-    }
-    mine = await stopRec(); rb.textContent = '🎙 Recommencer'; rb.classList.remove('live'); $('#mine').disabled = false;
-    evaluate(p, mine);
+  const done = blob => {
+    rb.textContent = '🎙 Recommencer'; rb.classList.remove('live');
+    if (!blob) { if (my === flowId) toast('Je ne t\'ai pas entendu. Appuie sur Parler.'); return; }
+    mine = blob; $('#mine').disabled = false; evaluate(p, mine, my);
   };
+  session.listen = async () => {
+    if (my !== flowId || rec) return;
+    try { rb.textContent = '⏹ J\'ai fini'; rb.classList.add('live'); await listenAuto(done); }
+    catch { rb.textContent = '🎙 Parler'; rb.classList.remove('live'); toast("Impossible d'accéder au micro. Autorise-le dans ton navigateur."); }
+  };
+  rb.onclick = () => {
+    if (vad) { clearInterval(vad); vad = null; stopRec().then(done); return; }
+    if (rec) { stopRec().then(done); return; }
+    session.listen();
+  };
+  if (auto()) (async () => {
+    try {
+      if (m.k === 'translate') await sayFr('Comment dit-on : ' + p.fr);
+      else { await playBlob(await tts(p.wo), settings.slow || recentAcc() < 0.55 ? 0.85 : 1); }
+    } catch (e) { toast(e.message); }
+    if (my === flowId) session.listen();
+  })();
+  else if (listen) speak(p.wo);
 }
-async function evaluate(p, blob) {
+async function evaluate(p, blob, my = flowId) {
   const out = $('#out');
   const explain = `<details ${modeFor(p).k !== 'repeat' ? 'open' : ''}><summary>Comment la phrase est construite</summary>${phraseBlock(p)}</details>`;
   const answer = `<p><b>${esc(p.wo)}</b> — ${esc(p.fr)}</p>`;
@@ -241,6 +297,13 @@ async function evaluate(p, blob) {
         <p>Attendu : ${marked}</p><p class="mute">J'ai compris : « ${esc(heard || '…')} »</p>
         <div class="row"><button id="model">🔊 Modèle</button><button id="cmp">⇄ Modèle puis ma voix</button><button class="go" id="next">Suivant →</button></div>${explain}</div>`;
       bindResult(p, blob, score);
+      if (auto() && my === flowId) {
+        session.tries++;
+        await playBlob(await tts(p.wo).catch(() => null) || new Blob(), 1); // réécoute du modèle
+        if (my !== flowId) return;
+        if (score >= 0.8 || session.tries >= 2) { await wait(900); if (my === flowId) $('#next')?.click(); }
+        else { await sayFr('Encore une fois.'); if (my === flowId) session.listen(); }
+      }
       return;
     } catch (e) { toast(e.message); }
   }
@@ -253,7 +316,7 @@ async function evaluate(p, blob) {
 function bindResult(p, blob, score) {
   $('#model').onclick = e => speak(p.wo, e.currentTarget);
   $('#cmp').onclick = async () => { try { await playBlob(await tts(p.wo)); } catch (e) { toast(e.message); } await playBlob(blob); };
-  const next = s => { grade(p, s); session.scores.push(s); session.i++; renderCard(); };
+  const next = s => { flowId++; grade(p, s); session.scores.push(s); session.i++; renderCard(); };
   if (score !== null) $('#next').onclick = () => next(score);
   app.querySelectorAll('[data-s]').forEach(b => b.onclick = () => next(+b.dataset.s));
 }
@@ -479,9 +542,10 @@ function viewSettings() {
   </div>
   <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0">4. Confort</h2>
+    <label><input type="checkbox" id="auto" style="width:auto;min-height:0" ${auto() ? 'checked' : ''}> Mode 100 % oral : les leçons se lisent seules et l'appli t'écoute automatiquement</label>
     <label><input type="checkbox" id="slow" style="width:auto;min-height:0" ${settings.slow ? 'checked' : ''}> Toujours parler plus lentement</label>
     <div class="row"><button id="dl">⬇ Télécharger tous les sons pour le hors-ligne</button></div>
-    <p class="mute" id="dlinfo">Utilise environ ${ALL.reduce((s, p) => s + p.wo.length, 0)} caractères de ton quota gratuit, une seule fois.</p>
+    <p class="mute" id="dlinfo">Utilise environ ${[...new Set(ALL.flatMap(p => [p.wo, ...wordsOf(p)]))].join('').length} caractères de ton quota gratuit, une seule fois.</p>
     <div class="row"><button id="reset">Remettre ma progression à zéro</button></div>
   </div>`;
   $('#saveKey').onclick = () => { settings.key = $('#key').value.trim(); save(); toast(settings.key ? 'Clé enregistrée.' : 'Clé effacée.'); if (settings.key) findVoices({ gender: 'female' }); };
@@ -492,6 +556,7 @@ function viewSettings() {
   $('#setV').onclick = () => { const v = $('#vid').value.trim(); if (v) setVoice(v, 'Voix ' + v.slice(0, 6)); };
   $('#test').onclick = e => speak('Na nga def?', e.currentTarget);
   $('#slow').onchange = e => { settings.slow = e.target.checked; save(); };
+  $('#auto').onchange = e => { settings.auto = e.target.checked; save(); };
   $('#dl').onclick = downloadAll;
   app.querySelectorAll('[data-unfix]').forEach(b => b.onclick = () => { fixes.splice(+b.dataset.unfix, 1); store.set('fixes', fixes); viewSettings(); });
   let armed = false;
@@ -530,15 +595,17 @@ async function myVoices() {
 }
 async function downloadAll() {
   const info = $('#dlinfo'); let n = 0;
-  for (const p of ALL) {
-    try { await tts(p.wo); n++; info.textContent = `Sons prêts : ${n} / ${ALL.length}`; }
+  const texts = [...new Set(ALL.flatMap(p => [p.wo, ...wordsOf(p)]))];
+  for (const t of texts) {
+    try { await tts(t); n++; info.textContent = `Sons prêts : ${n} / ${texts.length}`; }
     catch (e) { info.textContent = e.message; return; }
   }
-  info.textContent = `Les ${ALL.length} sons sont enregistrés sur cet appareil. Tu peux t'entraîner sans connexion (la correction automatique, elle, a besoin d'Internet).`;
+  info.textContent = `Les ${n} sons sont enregistrés sur cet appareil. Tu peux t'entraîner sans connexion (la correction automatique, elle, a besoin d'Internet).`;
 }
 
 // ---------- Navigation ----------
 function route() {
+  flowId++; try { player.pause(); speechSynthesis.cancel(); } catch {}
   if (vad) { clearInterval(vad); vad = null; }
   if (rec) { try { stopRec(); } catch {} }
   const h = location.hash.slice(1) || 'accueil';
