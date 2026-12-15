@@ -277,12 +277,25 @@ const SCENES = {
   famille: "Tu es une voisine sénégalaise accueillante qui prend des nouvelles de l'apprenant et de sa famille."
 };
 let chat = { scene: 'libre', turns: [] };
+let fixes = store.get('fixes', []); // corrections de l'utilisateur : {wrong, right}
+const STYLE = `GUIDE DU WOLOF PARLÉ À DAKAR (à respecter) :
+- Parle comme une jeune Dakaroise : wolof urbain naturel, qui emprunte librement des mots français courants (réunion, bureau, taxi, téléphone, problème, normal, déjà) intégrés à la grammaire wolof : « Dama am réunion », « Taksi bi dafa seer ».
+- Phrases courtes et orales, pas de wolof littéraire ni de traduction mot à mot du français.
+- Utilise les tournures vivantes : « Waaw kay », « Déedéet », « Ndax… ? », « nag », « rekk », « kay », « dé », « Yaa ngi ci jamm ? », « Lu bees ? », « Dafa neex », « Amul solo », « Ba beneen yoon », « Inchallah ».
+- Conjugaison : accompli (lekk naa), insistance sur le verbe (dama/dafa), mise en relief (laa/la/moo), futur (dinaa), négation (-uma/-ul/duma), présentatif (maa ngi). Articles définis après le nom (kër gi, nit ki, xale bi, ndox mi).
+- Orthographe officielle CLAD : à, é, ë, ó, ñ, ŋ, x, voyelles et consonnes doubles (jàmm, dëkk, liggéey).
+- Si tu hésites sur une expression, choisis la plus simple et la plus courante plutôt qu'une tournure rare.
+EXEMPLE DE DIALOGUE NATUREL :
+A: Salaam aleekum ! — B: Maalekum salaam ! Na nga def ? — A: Maa ngi fi rekk. Yaw nag ? — B: Jàmm rekk, alxamdulilaay. Naka liggéey bi ? — A: Dafa metti tuuti, dama am réunion ci ngoon si.`;
 async function gemini(userText) {
   const lv = level();
   const known = ALL.filter(p => (prog[p.id]?.box || 0) >= 1).map(p => p.wo).slice(-40).join(' | ');
   const sys = `Tu es Awa, une jeune Sénégalaise de Dakar, chaleureuse, qui aide un Béninois francophone vivant et travaillant au Sénégal à pratiquer le wolof à l'oral.
 Situation : ${SCENES[chat.scene]}
 Niveau de l'apprenant : ${lv.name} (${lv.pct} % du parcours). Phrases qu'il connaît déjà : ${known || 'les salutations de base'}.
+${STYLE}
+Phrases de référence validées (réutilise-les, elles sont justes) : ${ALL.map(p => p.wo).join(' | ')}
+${fixes.length ? 'CORRECTIONS DONNÉES PAR DES SÉNÉGALAIS (priorité absolue, ne refais jamais ces erreurs) :\n' + fixes.map(f => `- Ne dis pas « ${f.wrong} », dis « ${f.right} »${f.note ? ' (' + f.note + ')' : ''}`).join('\n') : ''}
 Règles :
 - Réponds en wolof urbain de Dakar, orthographe officielle (CLAD), avec des phrases courtes adaptées à son niveau (1 ou 2 phrases au début, plus longues s'il progresse). Termine souvent par une question pour relancer.
 - L'apprenant peut parler wolof, ou français quand il ne sait pas. Sa phrase vient d'une transcription automatique et peut contenir des erreurs de reconnaissance.
@@ -330,9 +343,19 @@ function drawLog() {
     ${t.bot ? `<div class="card" style="max-width:95%">
       ${t.bot.correction ? `<p class="note"><b>Correction :</b> ${esc(t.bot.correction)}</p>` : ''}
       <div class="phrase" style="margin-top:8px"><button aria-label="Écouter" data-replay="${i}">🔊</button><div><div class="wo">${esc(t.bot.wo)}</div><div class="fr">${esc(t.bot.fr)}</div></div></div>
-      ${t.bot.construction ? `<details><summary>Comment c'est construit</summary><p>${esc(t.bot.construction)}</p></details>` : ''}</div>` : '<div class="card mute">Awa réfléchit…</div>'}`).join('')
+      ${t.bot.construction ? `<details><summary>Comment c'est construit</summary><p>${esc(t.bot.construction)}</p></details>` : ''}
+      <details><summary>Corriger Awa</summary><p class="mute">Un Sénégalais t'a dit que ce n'est pas naturel ? Note la bonne version : Awa s'en souviendra.</p>
+        <label for="fx${i}">Bonne version en wolof</label><input id="fx${i}" value="${esc(t.bot.wo)}">
+        <label for="fn${i}">Remarque (facultatif)</label><input id="fn${i}" placeholder="ex. on dit plutôt… au bureau">
+        <div class="row"><button class="go" data-fix="${i}">Enregistrer la correction</button></div></details></div>` : '<div class="card mute">Awa réfléchit…</div>'}`).join('')
     : '<p class="mute">Dis bonjour à Awa pour commencer, par exemple « Salaam aleekum ».</p>';
   log.querySelectorAll('[data-replay]').forEach(b => b.onclick = async () => { const t = chat.turns[b.dataset.replay]; b.disabled = true; try { t.audio ||= await tts(t.bot.wo, false); await playBlob(t.audio); } catch (e) { toast(e.message); } b.disabled = false; });
+  log.querySelectorAll('[data-fix]').forEach(b => b.onclick = () => {
+    const i = b.dataset.fix, t = chat.turns[i], right = $('#fx' + i).value.trim();
+    if (!right || right === t.bot.wo) return toast('Modifie la phrase avant d\'enregistrer.');
+    fixes.push({ wrong: t.bot.wo, right, note: $('#fn' + i).value.trim() }); store.set('fixes', fixes);
+    t.bot.wo = right; drawLog(); toast('Merci ! Awa retiendra cette correction.');
+  });
   if (chat.turns.length) log.lastElementChild?.scrollIntoView?.({ block: 'nearest' });
 }
 async function turn(text) {
@@ -373,6 +396,10 @@ function viewSettings() {
     <div class="row"><button class="go" id="saveG">Enregistrer</button></div>
   </div>
   <div class="card" style="margin-top:14px">
+    <h2 style="margin-top:0">Corrections apprises par Awa (${fixes.length})</h2>
+    ${fixes.length ? fixes.map((f, i) => `<div class="voice" style="border-top:1px solid var(--line);padding:8px 0"><div><s class="mute">${esc(f.wrong)}</s><br><b>${esc(f.right)}</b>${f.note ? `<br><small class="mute">${esc(f.note)}</small>` : ''}</div><button data-unfix="${i}">Supprimer</button></div>`).join('') : '<p class="mute">Aucune pour l\'instant. Utilise « Corriger Awa » dans la conversation.</p>'}
+  </div>
+  <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0">4. Confort</h2>
     <label><input type="checkbox" id="slow" style="width:auto;min-height:0" ${settings.slow ? 'checked' : ''}> Toujours parler plus lentement</label>
     <div class="row"><button id="dl">⬇ Télécharger tous les sons pour le hors-ligne</button></div>
@@ -388,6 +415,7 @@ function viewSettings() {
   $('#test').onclick = e => speak('Na nga def?', e.currentTarget);
   $('#slow').onchange = e => { settings.slow = e.target.checked; save(); };
   $('#dl').onclick = downloadAll;
+  app.querySelectorAll('[data-unfix]').forEach(b => b.onclick = () => { fixes.splice(+b.dataset.unfix, 1); store.set('fixes', fixes); viewSettings(); });
   let armed = false;
   $('#reset').onclick = e => { if (!armed) { armed = true; e.target.textContent = 'Confirmer : tout effacer ?'; return; } prog = {}; hist = []; days = {}; save(); toast('Progression remise à zéro.'); viewSettings(); };
 }
