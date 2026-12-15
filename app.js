@@ -378,15 +378,27 @@ Phrases de référence validées (réutilise-les, elles sont justes) : ${ALL.map
 ${fixes.length ? 'CORRECTIONS DONNÉES PAR DES LOCUTEURS NATIFS (priorité absolue, ne refais jamais ces erreurs) :\n' + fixes.map(f => `- Ne dis pas « ${f.wrong} », dis « ${f.right} »${f.note ? ' (' + f.note + ')' : ''}`).join('\n') : ''}
 ${extra}`;
 }
-async function gcall(sys, contents) {
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${settings.gmodel || 'gemini-flash-latest'}:generateContent`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.gkey },
-    body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: { responseMimeType: 'application/json', temperature: 0.8 } })
-  });
-  const body = await r.text();
-  if (!r.ok) throw new Error(r.status === 429 ? 'Limite gratuite Gemini atteinte pour le moment, réessaie dans une minute.' : r.status === 400 || r.status === 403 ? 'Clé Gemini refusée ou modèle indisponible (' + r.status + '). Vérifie Réglages.' : 'Erreur Gemini ' + r.status);
-  const txt = JSON.parse(body).candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '{}';
-  return JSON.parse(txt.replace(/^```(json)?|```$/g, ''));
+// Essaie plusieurs modèles Gemini gratuits : si l'un est saturé ou trop lent, on passe au suivant.
+const FAST = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.6-flash', 'gemini-flash-latest'];
+const SMART = ['gemini-3.6-flash', 'gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
+async function gcall(sys, contents, smart = false) {
+  const chain = [...new Set([...(settings.gmodel && settings.gmodel !== 'gemini-flash-latest' ? [settings.gmodel] : []), ...(smart ? SMART : FAST)])];
+  let last = 'Gemini ne répond pas pour le moment, réessaie dans une minute.';
+  for (const m of chain) {
+    const c = new AbortController(), t = setTimeout(() => c.abort(), smart ? 30000 : 15000);
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+        method: 'POST', signal: c.signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.gkey },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: { responseMimeType: 'application/json', temperature: 0.8 } })
+      });
+      const body = await r.text();
+      if (r.status === 400 || r.status === 401 || r.status === 403) { if (/API key/i.test(body)) throw Object.assign(new Error('Clé Gemini refusée. Vérifie Réglages.'), { fatal: true }); continue; }
+      if (!r.ok) { if (r.status === 429) last = 'Limite gratuite Gemini atteinte pour le moment, réessaie dans une minute.'; continue; }
+      const txt = JSON.parse(body).candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '{}';
+      return JSON.parse(txt.replace(/^```(json)?|```$/g, ''));
+    } catch (e) { if (e.fatal) throw e; } finally { clearTimeout(t); }
+  }
+  throw new Error(last);
 }
 // Pendant la conversation : réponse naturelle uniquement, aucune correction.
 async function gemini(userText) {
@@ -407,7 +419,7 @@ async function debrief() {
 - Choisis seulement les 3 à 5 erreurs les PLUS IMPORTANTES de l'apprenant (celles qui gênent la compréhension ou qui reviennent souvent). Ignore les petites fautes, les accents et les erreurs probables de transcription automatique.
 - Pour chaque phrase qu'il a dite en français faute de savoir, tu peux donner la version ${L.name} (compte-la dans les 3 à 5).
 - Réponds UNIQUEMENT en JSON : {"bravo": "1 ou 2 phrases d'encouragement concrètes", "corrections": [{"dit": "ce qu'il a dit", "correct": "la bonne phrase en ${L.name}", "pourquoi": "explication courte de la construction"}], "a_retenir": "une expression utile de la conversation à retenir, en wolof, avec sa traduction"}`);
-  return gcall(sys, [{ role: 'user', parts: [{ text: 'Voici la conversation :\n' + transcript }] }]);
+  return gcall(sys, [{ role: 'user', parts: [{ text: 'Voici la conversation :\n' + transcript }] }], true);
 }
 
 // Écoute mains libres : s'arrête tout seul quand l'apprenant se tait.
@@ -550,7 +562,7 @@ function viewSettings() {
     <h2 style="margin-top:0">3. Clé Gemini (pour la conversation libre, gratuite)</h2>
     <ol><li>Va sur <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a> avec ton compte Google.</li><li>Clique sur « Create API key », puis copie-la ici.</li></ol>
     <label for="gkey">Clé Gemini</label><input id="gkey" type="password" autocomplete="off" value="${esc(settings.gkey || '')}" placeholder="AIza…">
-    <label for="gmodel">Modèle (laisser tel quel)</label><input id="gmodel" value="${esc(settings.gmodel || 'gemini-flash-latest')}">
+    <label for="gmodel">Modèle préféré (laisser vide = automatique)</label><input id="gmodel" value="${esc(settings.gmodel && settings.gmodel !== 'gemini-flash-latest' ? settings.gmodel : '')}" placeholder="automatique">
     <div class="row"><button class="go" id="saveG">Enregistrer</button></div>
   </div>
   <div class="card" style="margin-top:14px">
@@ -566,7 +578,7 @@ function viewSettings() {
     <div class="row"><button id="reset">Remettre ma progression à zéro</button></div>
   </div>`;
   $('#saveKey').onclick = () => { settings.key = $('#key').value.trim(); save(); toast(settings.key ? 'Clé enregistrée.' : 'Clé effacée.'); if (settings.key) findVoices({ gender: 'female' }); };
-  $('#saveG').onclick = () => { settings.gkey = $('#gkey').value.trim(); settings.gmodel = $('#gmodel').value.trim() || 'gemini-flash-latest'; save(); toast('Clé Gemini enregistrée.'); };
+  $('#saveG').onclick = () => { settings.gkey = $('#gkey').value.trim(); settings.gmodel = $('#gmodel').value.trim(); save(); toast('Clé Gemini enregistrée.'); };
   $('#find').onclick = () => findVoices({ gender: 'female' });
   $('#findAll').onclick = () => findVoices({});
   $('#mineV').onclick = myVoices;
