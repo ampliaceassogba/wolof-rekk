@@ -1,0 +1,364 @@
+{
+// ---------- Données ----------
+const API = 'https://api.elevenlabs.io/v1';
+const DEFAULT_VOICE = { id: 'EXAVITQu4vr4xnSDxMaL', name: 'Sarah (voix par défaut)' };
+const INTERVALS = [0, 10 * 60e3, 864e5, 3 * 864e5, 7 * 864e5, 16 * 864e5, 35 * 864e5]; // par « boîte »
+const LEVELS = ['Débutant', 'Premiers pas', 'Élémentaire', 'Pré-intermédiaire', 'Intermédiaire', 'Avancé', 'Comme à Dakar'];
+
+const ALL = [];
+LESSONS.forEach(l => l.phrases.forEach((p, i) => { p.id = l.id + '-' + i; p.lesson = l; ALL.push(p); }));
+const byId = Object.fromEntries(ALL.map(p => [p.id, p]));
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('wr-' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('wr-' + k, JSON.stringify(v)); } catch {} }
+};
+let settings = store.get('settings', { key: '', voice: DEFAULT_VOICE.id, voiceName: DEFAULT_VOICE.name, slow: false });
+let prog = store.get('prog', {});        // id -> {box, due, n, last}
+let hist = store.get('hist', []);        // derniers scores (0..1)
+let days = store.get('days', {});        // 'AAAA-MM-JJ' -> nb d'exercices
+const save = () => { store.set('settings', settings); store.set('prog', prog); store.set('hist', hist); store.set('days', days); };
+
+const $ = s => document.querySelector(s);
+const app = $('#app');
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 3500); }
+const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+
+// ---------- Niveau adaptatif ----------
+function mastery() { return ALL.reduce((s, p) => s + Math.min(prog[p.id]?.box || 0, 6), 0) / (ALL.length * 6); }
+function level() { const m = mastery(); const i = Math.min(LEVELS.length - 1, Math.floor(m * LEVELS.length)); return { i, name: LEVELS[i], pct: Math.round(m * 100) }; }
+function recentAcc() { const h = hist.slice(-20); return h.length ? h.reduce((a, b) => a + b, 0) / h.length : 0.75; }
+function streak() { let n = 0; const d = new Date(); for (;;) { const k = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); if (days[k]) { n++; d.setDate(d.getDate() - 1); } else if (n === 0 && k === today()) { d.setDate(d.getDate() - 1); } else break; } return n; }
+function lessonPct(l) { return Math.round(l.phrases.reduce((s, p) => s + Math.min(prog[p.id]?.box || 0, 4), 0) / (l.phrases.length * 4) * 100); }
+
+// Construit une séance : d'abord les révisions dues, puis du nouveau selon la réussite récente.
+function buildSession() {
+  const now = Date.now(), acc = recentAcc();
+  const due = ALL.filter(p => prog[p.id] && prog[p.id].due <= now).sort((a, b) => prog[a.id].due - prog[b.id].due);
+  const nNew = acc >= 0.85 ? 5 : acc >= 0.7 ? 3 : acc >= 0.5 ? 2 : 1;
+  // Les nouvelles phrases suivent l'ordre des leçons ; une leçon s'ouvre quand la précédente est vue.
+  const fresh = ALL.filter(p => !prog[p.id]).slice(0, nNew);
+  let list = [...due.slice(0, 12 - fresh.length), ...fresh];
+  if (list.length < 6) { // Rien à réviser : on reprend les phrases les plus faibles
+    const weak = ALL.filter(p => prog[p.id] && !list.includes(p)).sort((a, b) => prog[a.id].box - prog[b.id].box || prog[a.id].due - prog[b.id].due);
+    list = list.concat(weak.slice(0, 8 - list.length));
+  }
+  return list;
+}
+function modeFor(p) {
+  const b = prog[p.id]?.box || 0;
+  if (b <= 1) return { k: 'repeat', label: 'Écoute et répète' };
+  if (b <= 3) return { k: 'memory', label: 'Répète de mémoire' };
+  return { k: 'translate', label: 'Traduis à voix haute' };
+}
+function grade(p, score) {
+  const r = prog[p.id] || { box: 0, due: 0, n: 0 };
+  if (score >= 0.8) r.box = Math.min(r.box + 1, 6);
+  else if (score < 0.5) r.box = Math.max(0, r.box - 2);
+  r.due = Date.now() + (score >= 0.5 ? INTERVALS[r.box] : 60e3);
+  r.n++; r.last = score;
+  prog[p.id] = r; hist.push(score); hist = hist.slice(-50);
+  days[today()] = (days[today()] || 0) + 1;
+  save();
+}
+
+// ---------- Audio : IndexedDB + ElevenLabs ----------
+let dbp;
+function db() { return dbp ||= new Promise((ok, ko) => { const r = indexedDB.open('wolof-rekk', 1); r.onupgradeneeded = () => r.result.createObjectStore('audio'); r.onsuccess = () => ok(r.result); r.onerror = () => ko(r.error); }); }
+async function idb(mode, fn) { const d = await db(); return new Promise((ok, ko) => { const t = d.transaction('audio', mode); const r = fn(t.objectStore('audio')); t.oncomplete = () => ok(r.result); t.onerror = () => ko(t.error); }); }
+const audioGet = k => idb('readonly', s => s.get(k)).catch(() => null);
+const audioPut = (k, v) => idb('readwrite', s => s.put(v, k)).catch(() => null);
+
+function apiErr(r, body) {
+  if (r.status === 401) return 'Clé API refusée. Vérifie-la dans Réglages.';
+  if (r.status === 429 || /quota/i.test(body)) return 'Quota gratuit ElevenLabs épuisé pour ce mois. Passe en mode « je compare moi-même ».';
+  return 'Erreur ElevenLabs (' + r.status + ') : ' + body.slice(0, 160);
+}
+async function tts(text) {
+  const key = settings.voice + '|' + text;
+  const cached = await audioGet(key);
+  if (cached) return cached;
+  if (!settings.key) throw new Error('Ajoute ta clé ElevenLabs dans Réglages pour entendre la voix wolof.');
+  if (!navigator.onLine) throw new Error('Pas de connexion : ce son n\'a pas encore été téléchargé.');
+  const r = await fetch(`${API}/text-to-speech/${settings.voice}?output_format=mp3_44100_128`, {
+    method: 'POST', headers: { 'xi-api-key': settings.key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, model_id: 'eleven_v4', language_code: 'wo', voice_settings: { stability: 0.45, similarity_boost: 0.8 } })
+  });
+  if (!r.ok) throw new Error(apiErr(r, await r.text()));
+  const blob = await r.blob();
+  await audioPut(key, blob);
+  return blob;
+}
+let player = new Audio();
+function playBlob(blob, rate = 1) {
+  return new Promise(ok => { player.pause(); player = new Audio(URL.createObjectURL(blob)); player.playbackRate = rate; player.onended = ok; player.onerror = ok; player.play().catch(ok); });
+}
+async function speak(text, btn) {
+  if (btn) btn.disabled = true;
+  try { await playBlob(await tts(text), settings.slow || recentAcc() < 0.55 ? 0.85 : 1); }
+  catch (e) { toast(e.message); }
+  finally { if (btn) btn.disabled = false; }
+}
+async function stt(blob) {
+  const f = new FormData();
+  f.append('model_id', 'scribe_v2');
+  f.append('language_code', 'wol');
+  f.append('tag_audio_events', 'false');
+  f.append('file', blob, 'voix.' + (blob.type.includes('mp4') ? 'mp4' : 'webm'));
+  const r = await fetch(`${API}/speech-to-text`, { method: 'POST', headers: { 'xi-api-key': settings.key }, body: f });
+  if (!r.ok) throw new Error(apiErr(r, await r.text()));
+  return (await r.json()).text || '';
+}
+
+// ---------- Enregistrement ----------
+let rec = null, chunks = [];
+async function startRec() {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+  rec = new MediaRecorder(stream, type ? { mimeType: type } : {});
+  chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+  rec.start();
+}
+function stopRec() {
+  return new Promise(ok => { rec.onstop = () => { rec.stream.getTracks().forEach(t => t.stop()); ok(new Blob(chunks, { type: rec.mimeType || 'audio/webm' })); rec = null; }; rec.stop(); });
+}
+
+// ---------- Comparaison du texte ----------
+const norm = s => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+function lev(a, b) { const m = a.length, n = b.length; let prev = Array.from({ length: n + 1 }, (_, j) => j); for (let i = 1; i <= m; i++) { const cur = [i]; for (let j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); prev = cur; } return prev[n]; }
+const sim = (a, b) => 1 - lev(a, b) / Math.max(a.length, b.length, 1);
+function compare(expected, heard) {
+  const ew = norm(expected).split(' ').filter(Boolean), hw = norm(heard).split(' ').filter(Boolean);
+  // Alignement mot à mot (programmation dynamique sur la similarité).
+  const n = ew.length, m = hw.length, D = Array.from({ length: n + 1 }, () => Array(m + 1).fill(0));
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) D[i][j] = Math.max(D[i - 1][j], D[i][j - 1], D[i - 1][j - 1] + sim(ew[i - 1], hw[j - 1]));
+  const best = Array(n).fill(0); let i = n, j = m;
+  while (i > 0 && j > 0) { const s = sim(ew[i - 1], hw[j - 1]); if (Math.abs(D[i][j] - (D[i - 1][j - 1] + s)) < 1e-9) { best[i - 1] = s; i--; j--; } else if (D[i - 1][j] >= D[i][j - 1]) i--; else j--; }
+  const extra = Math.max(0, m - n) * 0.15;
+  const score = Math.max(0, best.reduce((a, b) => a + b, 0) / Math.max(n, 1) - extra / Math.max(n, 1));
+  // Le découpage en mots varie (nanga / na nga) : on compare aussi les phrases sans espaces.
+  const joined = sim(ew.join(''), hw.join(''));
+  const final = Math.max(score, joined);
+  const words = expected.split(/\s+/);
+  // Associe chaque mot affiché à son score (les mots affichés et normalisés ont le même ordre).
+  let k = 0; const marked = words.map(w => { if (!norm(w)) return esc(w); const s = Math.max(best[k++] ?? 0, joined >= 0.9 ? 1 : 0); return `<span class="${s >= 0.75 ? 'w-ok' : 'w-bad'}">${esc(w)}</span>`; }).join(' ');
+  return { score: Math.min(1, final), marked };
+}
+
+// ---------- Vues ----------
+function phraseBlock(p, open) {
+  return `<div class="mots">${p.mots.map(([w, f]) => `<span><b>${esc(w)}</b>${esc(f)}</span>`).join('')}</div><p class="note">${esc(p.note)}</p>`;
+  void open;
+}
+function viewHome() {
+  const lv = level(), s = streak(), dueN = ALL.filter(p => prog[p.id] && prog[p.id].due <= Date.now()).length, seen = Object.keys(prog).length;
+  const next = LESSONS.find(l => l.phrases.some(p => !prog[p.id])) || LESSONS[0];
+  app.innerHTML = `
+  <section class="hero">
+    <div>
+      <h1>Na nga def ? Prêt pour ta séance de wolof ?</h1>
+      <p class="mute">Écoute, répète à voix haute, l'appli te corrige et adapte la suite à ton niveau.</p>
+      <div class="row"><a class="btn primary" href="#seance">▶ Commencer la séance</a><a class="btn" style="background:transparent;color:#fff;border-color:#fff" href="#lecon-${next.id}">Voir la leçon « ${esc(next.titre)} »</a></div>
+    </div>
+    <div class="lvl">
+      <span class="mute">Ton niveau</span><b>${esc(lv.name)}</b>
+      <div class="bar"><i style="width:${Math.max(2, lv.pct)}%"></i></div>
+      <div class="stats"><span>${seen} / ${ALL.length} phrases vues</span><span>${dueN} à réviser</span><span>${s} jour${s > 1 ? 's' : ''} d'affilée</span><span>Réussite récente ${Math.round(recentAcc() * 100)} %</span></div>
+    </div>
+  </section>
+  ${settings.key ? '' : `<p class="warn">Pour entendre la voix wolof et être corrigé automatiquement, ajoute ta clé gratuite ElevenLabs dans <a href="#reglages">Réglages</a>. Sans clé, tu peux déjà lire les leçons et t'enregistrer.</p>`}
+  <h2>Les leçons</h2>
+  <div class="grid">${LESSONS.map(lessonCard).join('')}</div>`;
+}
+function lessonCard(l) {
+  const pct = lessonPct(l);
+  return `<a class="card lesson" href="#lecon-${l.id}"><small>${esc(l.theme)} · ${l.phrases.length} phrases</small><h3>${esc(l.titre)}</h3><div class="bar"><i style="width:${Math.max(2, pct)}%"></i></div><small>${pct} % maîtrisé</small></a>`;
+}
+function viewLessons() { app.innerHTML = `<h1>Toutes les leçons</h1><p class="mute">Les séances suivent cet ordre, mais tu peux ouvrir n'importe quelle leçon pour écouter et lire les explications.</p><div class="grid">${LESSONS.map(lessonCard).join('')}</div>`; }
+function viewLesson(id) {
+  const l = LESSONS.find(x => x.id === id); if (!l) return viewHome();
+  app.innerHTML = `<p><a href="#lecons">← Leçons</a></p><h1>${esc(l.titre)}</h1><p>${esc(l.intro)}</p>
+  <div class="row"><button class="primary" id="drill">▶ Pratiquer cette leçon</button></div>
+  <div style="display:grid;gap:12px">${l.phrases.map(p => `
+    <div class="card"><div class="phrase"><button aria-label="Écouter" data-say="${esc(p.id)}">🔊</button><div><div class="wo">${esc(p.wo)}</div><div class="fr">${esc(p.fr)}</div></div></div>
+    <details><summary>Comment la phrase est construite</summary>${phraseBlock(p)}</details></div>`).join('')}</div>`;
+  app.querySelectorAll('[data-say]').forEach(b => b.onclick = () => speak(byId[b.dataset.say].wo, b));
+  $('#drill').onclick = () => startSession(l.phrases.slice());
+}
+
+// ---------- Séance ----------
+let session = null;
+function startSession(list) { session = { list: list || buildSession(), i: 0, scores: [] }; if (location.hash !== '#seance') location.hash = '#seance'; else renderCard(); }
+function renderCard() {
+  if (!session) return startSession();
+  const { list, i } = session;
+  if (i >= list.length) return renderEnd();
+  const p = list[i], m = modeFor(p);
+  const shown = m.k === 'repeat' ? `<div class="big">${esc(p.wo)}</div><p class="fr">${esc(p.fr)}</p>`
+    : m.k === 'memory' ? `<div class="big hidden-wo">• • •</div><p class="fr">${esc(p.fr)}</p><p class="mute">Écoute, puis répète sans lire.</p>`
+    : `<p class="mute">Comment dit-on en wolof :</p><div class="big">${esc(p.fr)}</div>`;
+  app.innerHTML = `<div class="practice">
+    <div class="progress"><i style="width:${i / list.length * 100}%"></i></div>
+    <span class="mode">${m.label} · ${esc(p.lesson.titre)}</span>
+    <div class="card">${shown}
+      <div class="row">
+        ${m.k === 'translate' ? '' : '<button id="listen">🔊 Écouter</button>'}
+        <button class="rec" id="rec">🎙 Parler</button>
+        <button id="mine" disabled>▶ Ma voix</button>
+      </div>
+      <div id="out"></div>
+    </div>
+    <div class="row"><button id="skip">Passer</button><a class="btn" href="#accueil">Arrêter</a></div>
+  </div>`;
+  let mine = null;
+  const listen = $('#listen'); if (listen) { listen.onclick = () => speak(p.wo, listen); speak(p.wo); }
+  $('#skip').onclick = () => { session.i++; renderCard(); };
+  $('#mine').onclick = () => mine && playBlob(mine);
+  const rb = $('#rec');
+  rb.onclick = async () => {
+    if (!rec) {
+      try { await startRec(); rb.textContent = '⏹ Arrêter'; rb.classList.add('live'); }
+      catch { toast("Impossible d'accéder au micro. Autorise-le dans ton navigateur."); }
+      return;
+    }
+    mine = await stopRec(); rb.textContent = '🎙 Recommencer'; rb.classList.remove('live'); $('#mine').disabled = false;
+    evaluate(p, mine);
+  };
+}
+async function evaluate(p, blob) {
+  const out = $('#out');
+  const explain = `<details ${modeFor(p).k !== 'repeat' ? 'open' : ''}><summary>Comment la phrase est construite</summary>${phraseBlock(p)}</details>`;
+  const answer = `<p><b>${esc(p.wo)}</b> — ${esc(p.fr)}</p>`;
+  if (settings.key && navigator.onLine) {
+    out.innerHTML = '<div class="result">Je t\'écoute…</div>';
+    try {
+      const heard = await stt(blob);
+      const { score, marked } = compare(p.wo, heard);
+      const pct = Math.round(score * 100);
+      const msg = pct >= 80 ? 'Rafet na ! (C\'est bien !)' : pct >= 50 ? 'Presque ! Réécoute les mots en rouge.' : 'On recommence : écoute bien le modèle.';
+      out.innerHTML = `<div class="result"><div class="score">${pct} %</div><p>${msg}</p>
+        <p>Attendu : ${marked}</p><p class="mute">J'ai compris : « ${esc(heard || '…')} »</p>
+        <div class="row"><button id="model">🔊 Modèle</button><button id="cmp">⇄ Modèle puis ma voix</button><button class="go" id="next">Suivant →</button></div>${explain}</div>`;
+      bindResult(p, blob, score);
+      return;
+    } catch (e) { toast(e.message); }
+  }
+  // Mode sans correction automatique : l'utilisateur se note lui-même.
+  out.innerHTML = `<div class="result">${answer}<p>Écoute le modèle puis ta voix, et note-toi honnêtement :</p>
+    <div class="row"><button id="model">🔊 Modèle</button><button id="cmp">⇄ Modèle puis ma voix</button></div>
+    <div class="self"><button data-s="0.2">Raté</button><button data-s="0.6">Presque</button><button class="go" data-s="1">Bien dit</button></div>${explain}</div>`;
+  bindResult(p, blob, null);
+}
+function bindResult(p, blob, score) {
+  $('#model').onclick = e => speak(p.wo, e.currentTarget);
+  $('#cmp').onclick = async () => { try { await playBlob(await tts(p.wo)); } catch (e) { toast(e.message); } await playBlob(blob); };
+  const next = s => { grade(p, s); session.scores.push(s); session.i++; renderCard(); };
+  if (score !== null) $('#next').onclick = () => next(score);
+  app.querySelectorAll('[data-s]').forEach(b => b.onclick = () => next(+b.dataset.s));
+}
+function renderEnd() {
+  const s = session.scores, avg = s.length ? s.reduce((a, b) => a + b, 0) / s.length : 0, lv = level();
+  const tip = avg >= 0.85 ? 'Excellent ! La prochaine séance ajoutera plus de nouvelles phrases.' : avg >= 0.6 ? 'Bon travail. On garde le rythme et on révise ce qui coince.' : 'Pas de souci, ndànk-ndànk (doucement). La prochaine séance ira plus lentement, avec plus de révisions.';
+  app.innerHTML = `<div class="practice"><h1>Séance terminée</h1>
+    <div class="card"><p class="big">${Math.round(avg * 100)} %</p><p>${tip}</p><p>Niveau : <b>${esc(lv.name)}</b> (${lv.pct} % du parcours)</p>
+    <p class="mute">« Ndànk-ndànk mooy jàpp golo ci ñaay » : c'est doucement qu'on attrape le singe dans la forêt.</p>
+    <div class="row"><button class="primary" id="again">▶ Encore une séance</button><a class="btn" href="#accueil">Accueil</a></div></div></div>`;
+  $('#again').onclick = () => { session = null; startSession(); };
+}
+
+// ---------- Réglages ----------
+function viewSettings() {
+  app.innerHTML = `<h1>Réglages</h1>
+  <div class="card">
+    <h2 style="margin-top:0">1. Ta clé ElevenLabs (gratuite)</h2>
+    <p>Elle sert à la voix wolof et à la correction de ta prononciation. Elle reste sur cet appareil.</p>
+    <ol><li>Crée un compte gratuit sur <a href="https://elevenlabs.io/app/sign-up" target="_blank" rel="noopener">elevenlabs.io</a>.</li>
+    <li>Va dans <a href="https://elevenlabs.io/app/settings/api-keys" target="_blank" rel="noopener">Developers › API Keys</a> et crée une clé avec l'accès « Text to Speech », « Speech to Text » et « Voices ».</li>
+    <li>Colle-la ici.</li></ol>
+    <label for="key">Clé API</label><input id="key" type="password" autocomplete="off" value="${esc(settings.key)}" placeholder="sk_…">
+    <div class="row"><button class="go" id="saveKey">Enregistrer la clé</button></div>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <h2 style="margin-top:0">2. La voix</h2>
+    <p>Voix actuelle : <b id="vname">${esc(settings.voiceName)}</b></p>
+    <p class="mute">Cherche une voix féminine jeune qui parle wolof. Écoute l'extrait puis choisis.</p>
+    <div class="row"><button id="find">🔎 Voix féminines wolof</button><button id="findAll">Toutes les voix wolof</button><button id="mineV">Mes voix</button></div>
+    <div class="voices" id="voices"></div>
+    <label for="vid">Ou colle l'identifiant d'une voix</label><input id="vid" placeholder="ID de voix ElevenLabs">
+    <div class="row"><button id="setV">Utiliser cet identifiant</button><button id="test">🔊 Tester : « Na nga def ? »</button></div>
+  </div>
+  <div class="card" style="margin-top:14px">
+    <h2 style="margin-top:0">3. Confort</h2>
+    <label><input type="checkbox" id="slow" style="width:auto;min-height:0" ${settings.slow ? 'checked' : ''}> Toujours parler plus lentement</label>
+    <div class="row"><button id="dl">⬇ Télécharger tous les sons pour le hors-ligne</button></div>
+    <p class="mute" id="dlinfo">Utilise environ ${ALL.reduce((s, p) => s + p.wo.length, 0)} caractères de ton quota gratuit, une seule fois.</p>
+    <div class="row"><button id="reset">Remettre ma progression à zéro</button></div>
+  </div>`;
+  $('#saveKey').onclick = () => { settings.key = $('#key').value.trim(); save(); toast(settings.key ? 'Clé enregistrée.' : 'Clé effacée.'); if (settings.key) findVoices({ gender: 'female' }); };
+  $('#find').onclick = () => findVoices({ gender: 'female' });
+  $('#findAll').onclick = () => findVoices({});
+  $('#mineV').onclick = myVoices;
+  $('#setV').onclick = () => { const v = $('#vid').value.trim(); if (v) setVoice(v, 'Voix ' + v.slice(0, 6)); };
+  $('#test').onclick = e => speak('Na nga def?', e.currentTarget);
+  $('#slow').onchange = e => { settings.slow = e.target.checked; save(); };
+  $('#dl').onclick = downloadAll;
+  let armed = false;
+  $('#reset').onclick = e => { if (!armed) { armed = true; e.target.textContent = 'Confirmer : tout effacer ?'; return; } prog = {}; hist = []; days = {}; save(); toast('Progression remise à zéro.'); viewSettings(); };
+}
+function setVoice(id, name) { settings.voice = id; settings.voiceName = name; save(); $('#vname').textContent = name; toast('Voix choisie : ' + name); }
+async function api(path, opt = {}) {
+  if (!settings.key) throw new Error("Enregistre d'abord ta clé API.");
+  const r = await fetch(API + path, { ...opt, headers: { 'xi-api-key': settings.key, ...(opt.headers || {}) } });
+  if (!r.ok) throw new Error(apiErr(r, await r.text()));
+  return r.json();
+}
+async function findVoices(f) {
+  const box = $('#voices'); box.innerHTML = '<p class="mute">Recherche…</p>';
+  try {
+    const q = new URLSearchParams({ page_size: '30', language: 'wo', ...f });
+    const { voices = [] } = await api('/shared-voices?' + q);
+    if (!voices.length) { box.innerHTML = '<p class="mute">Aucune voix trouvée avec ces filtres. Essaie « Toutes les voix wolof ».</p>'; return; }
+    box.innerHTML = voices.map((v, i) => `<div class="card voice"><div><b>${esc(v.name)}</b><br><small class="mute">${esc([v.gender, v.age, v.accent, v.descriptive || v.description].filter(Boolean).join(' · ').slice(0, 120))}</small></div>
+      <div class="row" style="margin:0">${v.preview_url ? `<button data-prev="${i}">▶ Extrait</button>` : ''}<button class="go" data-pick="${i}">Choisir</button></div></div>`).join('');
+    box.querySelectorAll('[data-prev]').forEach(b => b.onclick = () => { player.pause(); player = new Audio(voices[b.dataset.prev].preview_url); player.play().catch(() => toast('Extrait indisponible.')); });
+    box.querySelectorAll('[data-pick]').forEach(b => b.onclick = async () => {
+      const v = voices[b.dataset.pick];
+      try { const r = await api(`/voices/add/${v.public_owner_id}/${v.voice_id}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ new_name: v.name }) }); setVoice(r.voice_id || v.voice_id, v.name); }
+      catch (e) { setVoice(v.voice_id, v.name); toast(/already|exist/i.test(e.message) ? 'Voix choisie : ' + v.name : e.message); }
+    });
+  } catch (e) { box.innerHTML = `<p class="warn">${esc(e.message)}</p>`; }
+}
+async function myVoices() {
+  const box = $('#voices'); box.innerHTML = '<p class="mute">Chargement…</p>';
+  try {
+    const { voices = [] } = await api('/voices');
+    box.innerHTML = voices.map((v, i) => `<div class="card voice"><div><b>${esc(v.name)}</b><br><small class="mute">${esc(Object.values(v.labels || {}).join(' · '))}</small></div><button class="go" data-pick="${i}">Choisir</button></div>`).join('');
+    box.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => setVoice(voices[b.dataset.pick].voice_id, voices[b.dataset.pick].name));
+  } catch (e) { box.innerHTML = `<p class="warn">${esc(e.message)}</p>`; }
+}
+async function downloadAll() {
+  const info = $('#dlinfo'); let n = 0;
+  for (const p of ALL) {
+    try { await tts(p.wo); n++; info.textContent = `Sons prêts : ${n} / ${ALL.length}`; }
+    catch (e) { info.textContent = e.message; return; }
+  }
+  info.textContent = `Les ${ALL.length} sons sont enregistrés sur cet appareil. Tu peux t'entraîner sans connexion (la correction automatique, elle, a besoin d'Internet).`;
+}
+
+// ---------- Navigation ----------
+function route() {
+  if (rec) { try { stopRec(); } catch {} }
+  const h = location.hash.slice(1) || 'accueil';
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + h));
+  if (h === 'seance') renderCard();
+  else if (h === 'lecons') viewLessons();
+  else if (h === 'reglages') viewSettings();
+  else if (h.startsWith('lecon-')) viewLesson(h.slice(6));
+  else { session = null; viewHome(); }
+  window.scrollTo(0, 0);
+}
+addEventListener('hashchange', route);
+route();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+}
