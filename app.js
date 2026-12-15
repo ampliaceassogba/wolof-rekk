@@ -2,7 +2,7 @@
 // ---------- Données ----------
 const API = 'https://api.elevenlabs.io/v1';
 // Relais : si le lien contient ?acces=CODE, l'appli passe par le serveur relais et n'a besoin d'aucune clé.
-const RELAY = 'https://wolof-rekk-relais.ampliaceassogba.workers.dev';
+const RELAY = 'https://wolof-rekk-relais.ampliaceassogba763.workers.dev';
 const DEFAULT_VOICE = { id: 'EXAVITQu4vr4xnSDxMaL', name: 'Sarah (voix par défaut)' };
 const INTERVALS = [0, 10 * 60e3, 864e5, 3 * 864e5, 7 * 864e5, 16 * 864e5, 35 * 864e5]; // par « boîte »
 const LANGS = {
