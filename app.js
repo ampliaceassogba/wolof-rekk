@@ -287,21 +287,18 @@ const STYLE = `GUIDE DU WOLOF PARLÉ À DAKAR (à respecter) :
 - Si tu hésites sur une expression, choisis la plus simple et la plus courante plutôt qu'une tournure rare.
 EXEMPLE DE DIALOGUE NATUREL :
 A: Salaam aleekum ! — B: Maalekum salaam ! Na nga def ? — A: Maa ngi fi rekk. Yaw nag ? — B: Jàmm rekk, alxamdulilaay. Naka liggéey bi ? — A: Dafa metti tuuti, dama am réunion ci ngoon si.`;
-async function gemini(userText) {
+function sysPrompt(extra) {
   const lv = level();
   const known = ALL.filter(p => (prog[p.id]?.box || 0) >= 1).map(p => p.wo).slice(-40).join(' | ');
-  const sys = `Tu es Awa, une jeune Sénégalaise de Dakar, chaleureuse, qui aide un Béninois francophone vivant et travaillant au Sénégal à pratiquer le wolof à l'oral.
+  return `Tu es Awa, une jeune Sénégalaise de Dakar, chaleureuse et drôle, qui discute avec un Béninois francophone vivant et travaillant au Sénégal pour l'aider à pratiquer le wolof à l'oral.
 Situation : ${SCENES[chat.scene]}
-Niveau de l'apprenant : ${lv.name} (${lv.pct} % du parcours). Phrases qu'il connaît déjà : ${known || 'les salutations de base'}.
+Niveau de l'apprenant : ${level().name} (${lv.pct} % du parcours). Phrases qu'il connaît déjà : ${known || 'les salutations de base'}.
 ${STYLE}
 Phrases de référence validées (réutilise-les, elles sont justes) : ${ALL.map(p => p.wo).join(' | ')}
 ${fixes.length ? 'CORRECTIONS DONNÉES PAR DES SÉNÉGALAIS (priorité absolue, ne refais jamais ces erreurs) :\n' + fixes.map(f => `- Ne dis pas « ${f.wrong} », dis « ${f.right} »${f.note ? ' (' + f.note + ')' : ''}`).join('\n') : ''}
-Règles :
-- Réponds en wolof urbain de Dakar, orthographe officielle (CLAD), avec des phrases courtes adaptées à son niveau (1 ou 2 phrases au début, plus longues s'il progresse). Termine souvent par une question pour relancer.
-- L'apprenant peut parler wolof, ou français quand il ne sait pas. Sa phrase vient d'une transcription automatique et peut contenir des erreurs de reconnaissance.
-- Réponds UNIQUEMENT en JSON : {"correction": "si sa phrase wolof avait une erreur : la bonne version + explication courte en français ; s'il a parlé français : comment le dire en wolof ; sinon chaîne vide", "wo": "ta réponse en wolof", "fr": "traduction française de ta réponse", "construction": "1 ou 2 phrases en français expliquant comment ta réponse est construite (pronoms, mise en relief, négation…)"}`;
-  const contents = chat.turns.flatMap(t => [{ role: 'user', parts: [{ text: t.user }] }, { role: 'model', parts: [{ text: JSON.stringify(t.bot) }] }]);
-  contents.push({ role: 'user', parts: [{ text: userText }] });
+${extra}`;
+}
+async function gcall(sys, contents) {
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${settings.gmodel || 'gemini-flash-latest'}:generateContent`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.gkey },
     body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: { responseMimeType: 'application/json', temperature: 0.8 } })
@@ -309,41 +306,102 @@ Règles :
   const body = await r.text();
   if (!r.ok) throw new Error(r.status === 429 ? 'Limite gratuite Gemini atteinte pour le moment, réessaie dans une minute.' : r.status === 400 || r.status === 403 ? 'Clé Gemini refusée ou modèle indisponible (' + r.status + '). Vérifie Réglages.' : 'Erreur Gemini ' + r.status);
   const txt = JSON.parse(body).candidates?.[0]?.content?.parts?.map(p => p.text).join('') || '{}';
-  const j = JSON.parse(txt.replace(/^```(json)?|```$/g, ''));
-  return { correction: j.correction || '', wo: j.wo || '', fr: j.fr || '', construction: j.construction || '' };
+  return JSON.parse(txt.replace(/^```(json)?|```$/g, ''));
 }
+// Pendant la conversation : réponse naturelle uniquement, aucune correction.
+async function gemini(userText) {
+  const sys = sysPrompt(`Règles pendant la conversation :
+- C'est une vraie conversation fluide : NE CORRIGE JAMAIS l'apprenant pendant l'échange, ne fais aucune remarque sur son wolof. Réagis seulement au sens, comme une amie.
+- Réponds en 1 à 3 phrases courtes, orales, adaptées à son niveau, et relance souvent avec une question.
+- Il peut mélanger français et wolof : comprends-le et réponds en wolof. Sa phrase vient d'une transcription automatique qui peut contenir des erreurs : devine le sens.
+- Réponds UNIQUEMENT en JSON : {"wo": "ta réponse en wolof", "fr": "traduction française"}`);
+  const contents = chat.turns.filter(t => t.bot).flatMap(t => [{ role: 'user', parts: [{ text: t.user }] }, { role: 'model', parts: [{ text: JSON.stringify(t.bot) }] }]);
+  contents.push({ role: 'user', parts: [{ text: userText }] });
+  const j = await gcall(sys, contents);
+  return { wo: j.wo || '', fr: j.fr || '' };
+}
+// À la fin : bilan avec seulement les corrections importantes.
+async function debrief() {
+  const transcript = chat.turns.filter(t => t.bot).map(t => `Apprenant : ${t.user}\nAwa : ${t.bot.wo}`).join('\n');
+  const sys = sysPrompt(`Tu fais maintenant le BILAN de la conversation, en français, en tant que professeure bienveillante.
+- Choisis seulement les 3 à 5 erreurs les PLUS IMPORTANTES de l'apprenant (celles qui gênent la compréhension ou qui reviennent souvent). Ignore les petites fautes, les accents et les erreurs probables de transcription automatique.
+- Pour chaque phrase qu'il a dite en français faute de savoir, tu peux donner la version wolof (compte-la dans les 3 à 5).
+- Réponds UNIQUEMENT en JSON : {"bravo": "1 ou 2 phrases d'encouragement concrètes", "corrections": [{"dit": "ce qu'il a dit", "correct": "la bonne phrase en wolof", "pourquoi": "explication courte de la construction"}], "a_retenir": "une expression utile de la conversation à retenir, en wolof, avec sa traduction"}`);
+  return gcall(sys, [{ role: 'user', parts: [{ text: 'Voici la conversation :\n' + transcript }] }]);
+}
+
+// Écoute mains libres : s'arrête tout seul quand l'apprenant se tait.
+let vad = null;
+async function listenAuto(onDone) {
+  await startRec();
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const an = ctx.createAnalyser(); an.fftSize = 1024;
+  ctx.createMediaStreamSource(rec.stream).connect(an);
+  const buf = new Float32Array(an.fftSize), t0 = Date.now();
+  let spoke = false, lastLoud = Date.now(), floor = 0.01;
+  vad = setInterval(async () => {
+    an.getFloatTimeDomainData(buf);
+    const rms = Math.sqrt(buf.reduce((a, v) => a + v * v, 0) / buf.length);
+    if (Date.now() - t0 < 400) { floor = Math.max(floor, rms * 1.5); return; } // bruit ambiant
+    if (rms > Math.max(0.02, floor * 2)) { spoke = true; lastLoud = Date.now(); }
+    const silence = Date.now() - lastLoud;
+    if ((spoke && silence > 1400) || Date.now() - t0 > 25000 || (!spoke && Date.now() - t0 > 12000)) {
+      clearInterval(vad); vad = null; ctx.close();
+      const blob = await stopRec(); onDone(spoke ? blob : null);
+    }
+  }, 100);
+}
+function stopAuto() { if (vad) { clearInterval(vad); vad = null; } if (rec) stopRec(); }
+
 function viewChat() {
   const ready = settings.key && settings.gkey;
+  if (chat.handsfree === undefined) chat.handsfree = true;
   app.innerHTML = `<div class="practice"><h1>Conversation avec Awa</h1>
   ${ready ? '' : `<p class="warn">Il faut ta clé ElevenLabs et ta clé Gemini gratuite dans <a href="#reglages">Réglages</a>.</p>`}
+  <p class="mute">Parle librement, en wolof ou en français quand tu bloques. Awa ne te corrige pas pendant la discussion : le bilan arrive à la fin.</p>
   <label for="scene">Situation</label><select id="scene">${Object.keys(SCENES).map(k => `<option value="${k}" ${k === chat.scene ? 'selected' : ''}>${{ libre: 'Discussion libre', marche: 'Au marché', taxi: 'En taxi', bureau: 'Au bureau', famille: 'Chez la voisine' }[k]}</option>`).join('')}</select>
+  <label><input type="checkbox" id="hf" style="width:auto;min-height:0" ${chat.handsfree ? 'checked' : ''}> Mains libres : l'appli t'écoute dès qu'Awa a fini de parler</label>
   <div id="log" style="display:grid;gap:10px;margin:16px 0"></div>
-  <div class="card"><div class="row" style="margin:0"><button class="rec" id="talk" ${ready ? '' : 'disabled'}>🎙 Parler</button><button id="restart">Nouvelle conversation</button></div>
-  <label for="typed">Ou écris (wolof ou français)</label><div class="row" style="margin:0;flex-wrap:nowrap"><input id="typed" placeholder="Na nga def ?"><button class="go" id="send" ${ready ? '' : 'disabled'}>Envoyer</button></div>
-  <p class="mute" style="margin-top:8px">Chaque échange utilise environ 100 à 200 crédits ElevenLabs.</p></div></div>`;
+  <div class="card"><p id="state" class="mute" style="margin:0 0 8px"></p>
+  <div class="row" style="margin:0"><button class="rec" id="talk" ${ready ? '' : 'disabled'}>🎙 Parler</button><button class="primary" id="end" ${chat.turns.length ? '' : 'disabled'}>Terminer et voir le bilan</button><button id="restart">Recommencer</button></div>
+  <details><summary>Écrire au lieu de parler</summary><div class="row" style="flex-wrap:nowrap"><input id="typed" placeholder="Na nga def ?"><button class="go" id="send" ${ready ? '' : 'disabled'}>Envoyer</button></div></details>
+  <p class="mute" style="margin-top:8px">Chaque échange utilise environ 100 à 200 crédits ElevenLabs.</p></div>
+  <div id="bilan"></div></div>`;
   drawLog();
-  $('#scene').onchange = e => { chat = { scene: e.target.value, turns: [] }; drawLog(); };
-  $('#restart').onclick = () => { chat = { scene: chat.scene, turns: [] }; drawLog(); };
+  const state = m => { const e = $('#state'); if (e) e.textContent = m; };
+  $('#scene').onchange = e => { stopAuto(); chat = { scene: e.target.value, turns: [], handsfree: chat.handsfree }; viewChat(); };
+  $('#hf').onchange = e => { chat.handsfree = e.target.checked; };
+  $('#restart').onclick = () => { stopAuto(); chat = { scene: chat.scene, turns: [], handsfree: chat.handsfree }; viewChat(); };
   $('#send').onclick = () => { const v = $('#typed').value.trim(); if (v) { $('#typed').value = ''; turn(v); } };
   $('#typed').onkeydown = e => { if (e.key === 'Enter') $('#send').click(); };
+  $('#end').onclick = showDebrief;
   const tb = $('#talk');
-  tb.onclick = async () => {
-    if (!rec) { try { await startRec(); tb.textContent = '⏹ Envoyer'; tb.classList.add('live'); } catch { toast("Impossible d'accéder au micro."); } return; }
-    const blob = await stopRec(); tb.textContent = '🎙 Parler'; tb.classList.remove('live');
-    tb.disabled = true;
-    try { const heard = await stt(blob); if (heard.trim()) await turn(heard); else toast("Je n'ai rien entendu, réessaie."); }
-    catch (e) { toast(e.message); }
+  const handle = async blob => {
+    tb.textContent = '🎙 Parler'; tb.classList.remove('live');
+    if (!blob) { state('Je ne t\'ai pas entendu. Appuie sur Parler quand tu es prêt.'); return; }
+    state('Awa t\'écoute…'); tb.disabled = true;
+    try { const heard = await stt(blob); if (heard.trim()) await turn(heard); else state("Je n'ai rien compris, réessaie."); }
+    catch (e) { toast(e.message); state(''); }
     tb.disabled = false;
   };
+  chat.listen = async () => {
+    if (location.hash !== '#conversation' || rec) return;
+    try { tb.textContent = '⏹ J\'ai fini'; tb.classList.add('live'); state('À toi, je t\'écoute…'); await listenAuto(handle); }
+    catch { tb.textContent = '🎙 Parler'; tb.classList.remove('live'); toast("Impossible d'accéder au micro."); }
+  };
+  tb.onclick = () => {
+    if (vad) { clearInterval(vad); vad = null; stopRec().then(handle); return; } // fin manuelle
+    chat.listen();
+  };
+  chat.state = state;
 }
 function drawLog() {
   const log = $('#log'); if (!log) return;
   log.innerHTML = chat.turns.length ? chat.turns.map((t, i) => `
     <div class="card" style="justify-self:end;max-width:90%;background:var(--green2)">${esc(t.user)}</div>
     ${t.bot ? `<div class="card" style="max-width:95%">
-      ${t.bot.correction ? `<p class="note"><b>Correction :</b> ${esc(t.bot.correction)}</p>` : ''}
-      <div class="phrase" style="margin-top:8px"><button aria-label="Écouter" data-replay="${i}">🔊</button><div><div class="wo">${esc(t.bot.wo)}</div><div class="fr">${esc(t.bot.fr)}</div></div></div>
-      ${t.bot.construction ? `<details><summary>Comment c'est construit</summary><p>${esc(t.bot.construction)}</p></details>` : ''}
+      <div class="phrase"><button aria-label="Réécouter" data-replay="${i}">🔊</button><div><div class="wo">${esc(t.bot.wo)}</div>
+      <details><summary>Traduction</summary><div class="fr">${esc(t.bot.fr)}</div></details></div></div>
       <details><summary>Corriger Awa</summary><p class="mute">Un Sénégalais t'a dit que ce n'est pas naturel ? Note la bonne version : Awa s'en souviendra.</p>
         <label for="fx${i}">Bonne version en wolof</label><input id="fx${i}" value="${esc(t.bot.wo)}">
         <label for="fn${i}">Remarque (facultatif)</label><input id="fn${i}" placeholder="ex. on dit plutôt… au bureau">
@@ -354,8 +412,9 @@ function drawLog() {
     const i = b.dataset.fix, t = chat.turns[i], right = $('#fx' + i).value.trim();
     if (!right || right === t.bot.wo) return toast('Modifie la phrase avant d\'enregistrer.');
     fixes.push({ wrong: t.bot.wo, right, note: $('#fn' + i).value.trim() }); store.set('fixes', fixes);
-    t.bot.wo = right; drawLog(); toast('Merci ! Awa retiendra cette correction.');
+    t.bot.wo = right; t.audio = null; drawLog(); toast('Merci ! Awa retiendra cette correction.');
   });
+  const end = $('#end'); if (end) end.disabled = !chat.turns.some(t => t.bot);
   if (chat.turns.length) log.lastElementChild?.scrollIntoView?.({ block: 'nearest' });
 }
 async function turn(text) {
@@ -363,8 +422,27 @@ async function turn(text) {
   try {
     t.bot = await gemini(text); drawLog();
     days[today()] = (days[today()] || 0) + 1; save();
+    chat.state?.('Awa parle…');
     t.audio = await tts(t.bot.wo, false); await playBlob(t.audio, settings.slow ? 0.85 : 1);
-  } catch (e) { if (!t.bot) chat.turns.pop(); drawLog(); toast(e.message); }
+    chat.state?.('');
+    if (chat.handsfree) chat.listen?.();
+  } catch (e) { if (!t.bot) chat.turns.pop(); drawLog(); toast(e.message); chat.state?.(''); }
+}
+async function showDebrief() {
+  stopAuto();
+  const box = $('#bilan'); box.innerHTML = '<div class="card" style="margin-top:14px">Awa prépare ton bilan…</div>';
+  try {
+    const b = await debrief();
+    const cs = Array.isArray(b.corrections) ? b.corrections.slice(0, 5) : [];
+    box.innerHTML = `<div class="card" style="margin-top:14px"><h2 style="margin-top:0">Ton bilan</h2><p>${esc(b.bravo || '')}</p>
+      ${cs.length ? '<h3>À corriger en priorité</h3>' + cs.map((c, i) => `<div class="result"><p class="mute">Tu as dit : « ${esc(c.dit || '')} »</p>
+        <div class="phrase"><button aria-label="Écouter" data-say-fix="${i}">🔊</button><div class="wo">${esc(c.correct || '')}</div></div><p class="note">${esc(c.pourquoi || '')}</p></div>`).join('') : '<p>Rien d\'important à corriger, bravo !</p>'}
+      ${b.a_retenir ? `<p style="margin-top:12px"><b>À retenir :</b> ${esc(b.a_retenir)}</p>` : ''}
+      <div class="row"><button class="go" id="again2">Nouvelle conversation</button></div></div>`;
+    box.querySelectorAll('[data-say-fix]').forEach(x => x.onclick = () => speak(cs[x.dataset.sayFix].correct, x));
+    $('#again2').onclick = () => { chat = { scene: chat.scene, turns: [], handsfree: chat.handsfree }; viewChat(); };
+    box.scrollIntoView?.({ block: 'start' });
+  } catch (e) { box.innerHTML = `<p class="warn">${esc(e.message)}</p>`; }
 }
 
 // ---------- Réglages ----------
@@ -461,6 +539,7 @@ async function downloadAll() {
 
 // ---------- Navigation ----------
 function route() {
+  if (vad) { clearInterval(vad); vad = null; }
   if (rec) { try { stopRec(); } catch {} }
   const h = location.hash.slice(1) || 'accueil';
   document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + h));
