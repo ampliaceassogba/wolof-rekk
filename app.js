@@ -653,9 +653,15 @@ async function findVoices(f) {
   const box = $('#voices'); box.innerHTML = '<p class="mute">Recherche…</p>';
   try {
     const q = new URLSearchParams({ page_size: '30', language: L.tts, ...f });
-    const { voices = [] } = await api('/shared-voices?' + q);
+    let { voices = [] } = await api('/shared-voices?' + q), alt = false;
+    if (!voices.length) {
+      alt = true;
+      // Pas de voix étiquetée wolof/pulaar : on propose des voix ouest-africaines, le modèle v4 les fait parler la langue choisie.
+      const q2 = new URLSearchParams({ page_size: '30', search: 'african', ...f }); if (f.gender) q2.set('age', 'young');
+      voices = (await api('/shared-voices?' + q2)).voices || [];
+    }
     if (!voices.length) { box.innerHTML = '<p class="mute">Aucune voix trouvée avec ces filtres. Essaie « Toutes les voix ' + L.name + ' ».</p>'; return; }
-    box.innerHTML = voices.map((v, i) => `<div class="card voice"><div><b>${esc(v.name)}</b><br><small class="mute">${esc([v.gender, v.age, v.accent, v.descriptive || v.description].filter(Boolean).join(' · ').slice(0, 120))}</small></div>
+    box.innerHTML = (alt ? '<p class="mute">Aucune voix n\'est encore étiquetée ' + L.name + ' : voici des voix ouest-africaines. Elles parleront ' + L.name + ' grâce au modèle v4. Écoute l\'extrait, puis « Tester la voix » après l\'avoir choisie.</p>' : '') + voices.map((v, i) => `<div class="card voice"><div><b>${esc(v.name)}</b><br><small class="mute">${esc([v.gender, v.age, v.accent, v.descriptive || v.description].filter(Boolean).join(' · ').slice(0, 120))}</small></div>
       <div class="row" style="margin:0">${v.preview_url ? `<button data-prev="${i}">▶ Extrait</button>` : ''}<button class="go" data-pick="${i}">Choisir</button></div></div>`).join('');
     box.querySelectorAll('[data-prev]').forEach(b => b.onclick = () => { player.pause(); player = new Audio(voices[b.dataset.prev].preview_url); player.play().catch(() => toast('Extrait indisponible.')); });
     box.querySelectorAll('[data-pick]').forEach(b => b.onclick = async () => {
