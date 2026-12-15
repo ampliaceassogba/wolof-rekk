@@ -1,6 +1,8 @@
 {
 // ---------- Données ----------
 const API = 'https://api.elevenlabs.io/v1';
+// Relais : si le lien contient ?acces=CODE, l'appli passe par le serveur relais et n'a besoin d'aucune clé.
+const RELAY = 'https://wolof-rekk-relais.ampliaceassogba.workers.dev';
 const DEFAULT_VOICE = { id: 'EXAVITQu4vr4xnSDxMaL', name: 'Sarah (voix par défaut)' };
 const INTERVALS = [0, 10 * 60e3, 864e5, 3 * 864e5, 7 * 864e5, 16 * 864e5, 35 * 864e5]; // par « boîte »
 const LANGS = {
@@ -19,14 +21,24 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem('wr-' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('wr-' + k, JSON.stringify(v)); } catch {} }
 };
-let settings = store.get('settings', { key: '', voice: DEFAULT_VOICE.id, voiceName: DEFAULT_VOICE.name, slow: false });
+let settings = store.get('settings', { key: '', slow: false });
+{ const c = new URLSearchParams(location.search).get('acces'); if (c) { settings.acces = c; store.set('settings', settings); history.replaceState(null, '', location.pathname + location.hash); } }
+if (!settings.device) { settings.device = Math.random().toString(36).slice(2, 12); store.set('settings', settings); }
+const relay = () => !!settings.acces && !settings.key; // ses propres clés restent prioritaires
+const hasEL = () => !!settings.key || !!settings.acces;
+const hasG = () => !!settings.gkey || !!settings.acces;
+// Appel ElevenLabs (direct avec la clé, ou via le relais).
+function elFetch(path, opt = {}) {
+  if (relay()) return fetch(RELAY + '/el/v1' + path, { ...opt, headers: { 'x-wr-code': settings.acces, 'x-wr-device': settings.device, ...(opt.headers || {}) } });
+  return fetch(API + path, { ...opt, headers: { 'xi-api-key': settings.key, ...(opt.headers || {}) } });
+}
 const K = k => L.pfx + k; // chaque langue garde sa propre progression
 let prog = store.get(K('prog'), {});        // id -> {box, due, n, last}
 let hist = store.get(K('hist'), []);        // derniers scores (0..1)
 let days = store.get(K('days'), {});        // 'AAAA-MM-JJ' -> nb d'exercices
 // Voix séparée pour chaque langue (clé wr-voice-wo / wr-voice-ff), jamais mélangée dans les réglages communs.
 const VKEY = 'voice-' + L.code;
-let voice = store.get(VKEY, null) || (L.code === 'wo' && settings.voiceWo) || { id: DEFAULT_VOICE.id, name: DEFAULT_VOICE.name };
+let voice = store.get(VKEY, null) || (L.code === 'wo' && settings.voiceWo) || (typeof CONFIG !== 'undefined' && CONFIG.voices[L.code]) || { id: DEFAULT_VOICE.id, name: DEFAULT_VOICE.name };
 delete settings.voice; delete settings.voiceName; delete settings.voiceWo;
 const save = () => { store.set('settings', settings); store.set(K('prog'), prog); store.set(K('hist'), hist); store.set(K('days'), days); };
 
@@ -82,6 +94,7 @@ const audioGet = k => idb('readonly', s => s.get(k)).catch(() => null);
 const audioPut = (k, v) => idb('readwrite', s => s.put(v, k)).catch(() => null);
 
 function apiErr(r, body) {
+  if (r.status === 403 && /accès/.test(body)) return "Code d'accès invalide : redemande le lien à la personne qui te l'a envoyé.";
   const perm = (body.match(/permission (\w+)/) || [])[1];
   if (perm) return `Ta clé ElevenLabs n'a pas l'autorisation « ${perm} ». Sur elevenlabs.io › Developers › API Keys, modifie ta clé et mets « Voices » et « User » sur « Read » (ou « Access »), puis réessaie.`;
   if (r.status === 401) return 'Clé API refusée. Vérifie-la dans Réglages.';
@@ -92,10 +105,10 @@ async function tts(text, keep = true) {
   const key = voice.id + '|' + text;
   const cached = keep ? await audioGet(key) : null;
   if (cached) return cached;
-  if (!settings.key) throw new Error('Ajoute ta clé ElevenLabs dans Réglages pour entendre la voix ' + L.name + '.');
+  if (!hasEL()) throw new Error('Ajoute ta clé ElevenLabs dans Réglages pour entendre la voix ' + L.name + '.');
   if (!navigator.onLine) throw new Error('Pas de connexion : ce son n\'a pas encore été téléchargé.');
-  const r = await fetch(`${API}/text-to-speech/${voice.id}?output_format=mp3_44100_128`, {
-    method: 'POST', headers: { 'xi-api-key': settings.key, 'Content-Type': 'application/json' },
+  const r = await elFetch(`/text-to-speech/${voice.id}?output_format=mp3_44100_128`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, model_id: 'eleven_v4', language_code: L.tts, voice_settings: { stability: 0.45, similarity_boost: 0.8 } })
   });
   if (!r.ok) throw new Error(apiErr(r, await r.text()));
@@ -135,7 +148,7 @@ async function stt(blob) {
   f.append('language_code', L.stt);
   f.append('tag_audio_events', 'false');
   f.append('file', blob, 'voix.' + (blob.type.includes('mp4') ? 'mp4' : 'webm'));
-  const r = await fetch(`${API}/speech-to-text`, { method: 'POST', headers: { 'xi-api-key': settings.key }, body: f });
+  const r = await elFetch('/speech-to-text', { method: 'POST', body: f });
   if (!r.ok) throw new Error(apiErr(r, await r.text()));
   return (await r.json()).text || '';
 }
@@ -196,7 +209,7 @@ function viewHome() {
       <div class="stats"><span>${seen} / ${ALL.length} phrases vues</span><span>${dueN} à réviser</span><span>${s} jour${s > 1 ? 's' : ''} d'affilée</span><span>Réussite récente ${Math.round(recentAcc() * 100)} %</span></div>
     </div>
   </section>
-  ${settings.key ? '' : `<p class="warn">Pour entendre la voix ${L.name} et être corrigé automatiquement, ajoute ta clé gratuite ElevenLabs dans <a href="#reglages">Réglages</a>. Sans clé, tu peux déjà lire les leçons et t'enregistrer.</p>`}
+  ${hasEL() ? '' : `<p class="warn">Pour entendre la voix ${L.name} et être corrigé automatiquement, ajoute ta clé gratuite ElevenLabs dans <a href="#reglages">Réglages</a>. Sans clé, tu peux déjà lire les leçons et t'enregistrer.</p>`}
   <h2>Les leçons</h2>
   <div class="grid">${LESSONS_L.map(lessonCard).join('')}</div>`;
 }
@@ -299,7 +312,7 @@ async function evaluate(p, blob, my = flowId) {
   const out = $('#out');
   const explain = `<details ${modeFor(p).k !== 'repeat' ? 'open' : ''}><summary>Comment la phrase est construite</summary>${phraseBlock(p)}</details>`;
   const answer = `<p><b>${esc(p.wo)}</b> — ${esc(p.fr)}</p>`;
-  if (settings.key && navigator.onLine) {
+  if (hasEL() && navigator.onLine) {
     out.innerHTML = '<div class="result">Je t\'écoute…</div>';
     try {
       const heard = await stt(blob);
@@ -409,8 +422,8 @@ async function gcall(sys, contents, smart = false) {
   for (const m of chain) {
     const c = new AbortController(), t = setTimeout(() => c.abort(), smart ? 30000 : 15000);
     try {
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
-        method: 'POST', signal: c.signal, headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.gkey },
+      const r = await fetch(relay() ? `${RELAY}/gem/${m}` : `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+        method: 'POST', signal: c.signal, headers: relay() ? { 'Content-Type': 'application/json', 'x-wr-code': settings.acces, 'x-wr-device': settings.device } : { 'Content-Type': 'application/json', 'x-goog-api-key': settings.gkey },
         body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: { responseMimeType: 'application/json', temperature: 0.8 } })
       });
       const body = await r.text();
@@ -471,7 +484,7 @@ async function listenAuto(onDone) {
 function stopAuto() { if (vad) { clearInterval(vad); vad = null; } if (rec) stopRec(); }
 
 function viewChat() {
-  const ready = settings.key && settings.gkey;
+  const ready = hasEL() && hasG();
   if (chat.handsfree === undefined) chat.handsfree = true;
   app.innerHTML = `<div class="practice"><h1>Conversation avec ${L.persona}</h1><p><span class="mode">Niveau de conversation : ${Math.round(convo.lvl)}/10 · ${convo.hist.length} conversation${convo.hist.length > 1 ? 's' : ''}</span></p>
   ${ready ? '' : `<p class="warn">Il faut ta clé ElevenLabs et ta clé Gemini gratuite dans <a href="#reglages">Réglages</a>.</p>`}
@@ -577,6 +590,7 @@ async function showDebrief() {
 function viewSettings() {
   app.innerHTML = `<h1>Réglages</h1>
   <div class="card">
+    ${settings.acces ? `<p class="warn">Tu utilises l'accès partagé (aucune clé à saisir). Si tu colles ta propre clé ci-dessous, c'est elle qui sera utilisée.</p>` : ''}
     <h2 style="margin-top:0">1. Ta clé ElevenLabs (gratuite)</h2>
     <p>Elle sert à la voix ${L.name} et à la correction de ta prononciation. Elle reste sur cet appareil.</p>
     <ol><li>Crée un compte gratuit sur <a href="https://elevenlabs.io/app/sign-up" target="_blank" rel="noopener">elevenlabs.io</a>.</li>
@@ -587,7 +601,7 @@ function viewSettings() {
   </div>
   <div class="card" style="margin-top:14px">
     <h2 style="margin-top:0">2. La voix</h2>
-    <p>Voix actuelle : <b id="vname">${esc(voice.name)}</b></p>
+    <p>Voix actuelle : <b id="vname">${esc(voice.name)}</b> <small class="mute" id="vidshow">(${esc(voice.id)})</small></p>
     <p class="mute">Cherche une voix féminine jeune qui parle ${L.name}. Écoute l'extrait puis choisis.</p>
     <div class="row"><button id="find">🔎 Voix féminines ${L.name}</button><button id="findAll">Toutes les voix ${L.name}</button><button id="mineV">Mes voix</button></div>
     <div class="voices" id="voices"></div>
@@ -628,10 +642,10 @@ function viewSettings() {
   let armed = false;
   $('#reset').onclick = e => { if (!armed) { armed = true; e.target.textContent = 'Confirmer : tout effacer ?'; return; } prog = {}; hist = []; days = {}; save(); toast('Progression remise à zéro.'); viewSettings(); };
 }
-function setVoice(id, name) { voice = { id, name }; store.set(VKEY, voice); save(); $('#vname').textContent = name; toast('Voix choisie : ' + name); }
+function setVoice(id, name) { voice = { id, name }; store.set(VKEY, voice); save(); const vs = $('#vidshow'); if (vs) vs.textContent = '(' + id + ')'; $('#vname').textContent = name; toast('Voix choisie : ' + name); }
 async function api(path, opt = {}) {
-  if (!settings.key) throw new Error("Enregistre d'abord ta clé API.");
-  const r = await fetch(API + path, { ...opt, headers: { 'xi-api-key': settings.key, ...(opt.headers || {}) } });
+  if (!hasEL()) throw new Error("Enregistre d'abord ta clé API.");
+  const r = await elFetch(path, opt);
   if (!r.ok) throw new Error(apiErr(r, await r.text()));
   return r.json();
 }
